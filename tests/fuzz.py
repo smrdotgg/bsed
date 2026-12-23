@@ -386,6 +386,9 @@ def is_known(case, a, b):
     # With -z, one part of it lets `^` match after a newline within a match, and another doesn't.
     if '-z' in args and any(re.search(r'[^[]\^', x) for x in patterns):
         return True
+    # An end of the text with more after it matches before a newline in an address, but not in an `s`.
+    if any(re.search(r"\$\\?\)|\\'.", x, re.S) for x in patterns):
+        return True
     if not script.isascii():
         # Other characters can't end a range in every locale, and GNU sed says so.
         if a[0] == b[0] == 1 and b'Invalid collation character' in a[2] and b'Invalid range end' in b[2]:

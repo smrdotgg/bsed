@@ -485,13 +485,15 @@ priv fn turn(mut t: Tools, which: u64, d: [u8], mut out: bsed.page.Page) needs {
     }
     let keep: bsed.script.Turn = .Keep
     let once: bsed.script.Turn = .Keep
+    let waited = false
     for p in t.edits[which].parts {
         put_turned(t.upper, t.lower, p.text.view_of(), 0, p.text.len(), keep, mut once, mut out)
         if p.group is .Some(g) {
             let i = 2 * g.to_u64()
-            if i + 1 < t.groups.len() && bsed.replace.is_there(t.groups[i], t.groups[i + 1]) { put_turned(t.upper, t.lower, d, t.groups[i], t.groups[i + 1], keep, mut once, mut out) }
+            if i + 1 < t.groups.len() && bsed.replace.is_there(t.groups[i], t.groups[i + 1]) { put_turned(t.upper, t.lower, d, t.groups[i], t.groups[i + 1], keep, mut once, mut out) } else { bsed.replace.wait(mut once, mut waited) }
         }
         if p.turn is .Some(x) {
+            waited = false
             if x == .NextUpper || x == .NextLower { once = x } else {
                 keep = x
                 once = .Keep

@@ -10,19 +10,29 @@ pub fn is_there(from: u64, to: u64) -> bool { from < to && to != bsed.auto.NOWHE
 pub fn push(e: bsed.script.Edit, d: [u8], at: Vec<u64>, l: bsed.locale.Locale, mut out: std.bytes.Bytes) needs { bsed.locale.C } {
     let keep: bsed.script.Turn = .Keep
     let once: bsed.script.Turn = .Keep
+    let waited = false
     for p in e.parts {
         if !p.text.is_empty() { push_turned(p.text.view_of(), keep, mut once, l, mut out) }
         if p.group is .Some(g) {
             let i = 2 * g.to_u64()
-            if i + 1 < at.len() && is_there(at[i], at[i + 1]) { push_turned(d[at[i]..at[i + 1]], keep, mut once, l, mut out) }
+            if i + 1 < at.len() && is_there(at[i], at[i + 1]) { push_turned(d[at[i]..at[i + 1]], keep, mut once, l, mut out) } else { wait(mut once, mut waited) }
         }
         if p.turn is .Some(t) {
+            waited = false
             if t == .NextUpper || t == .NextLower { once = t } else {
                 keep = t
                 once = .Keep
             }
         }
     }
+}
+
+/// What a group with nothing in it does to a `\u` or `\l` before it: like in GNU sed, that waits for
+/// what's after one such group, but not after two.
+@inline
+pub fn wait(mut once: bsed.script.Turn, mut waited: bool) {
+    if waited { once = .Keep }
+    waited = true
 }
 
 /// Adds a text with its case changed: that of its first character by `once`, of the others by `keep`.
