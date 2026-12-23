@@ -1,0 +1,99 @@
+name: Benchmark
+
+# Runs by hand. Results are in the run's summary and artifacts.
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Only cases whose description contains this
+        default: ""
+      runs:
+        description: Runs of each program per case
+        default: "5"
+      scale:
+        description: Size of the inputs, 1 being around 100 MB each
+        default: "1"
+      rivals:
+        description: Time other versions of sed as well
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  rivals:
+    name: rivals (${{ matrix.name }})
+    if: inputs.rivals
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-24.04 }
+          - { name: linux-arm64, os: ubuntu-24.04-arm }
+          - { name: macos-arm64, os: macos-15 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: rivals
+          key: rivals-${{ matrix.name }}-${{ hashFiles('bench/rivals.sh') }}
+      - run: bench/rivals.sh rivals
+
+  bench:
+    name: ${{ matrix.name }} ${{ inputs.rivals && matrix.part || '' }}
+    needs: rivals
+    if: ${{ !cancelled() && needs.rivals.result != 'failure' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [linux-x64, linux-arm64, macos-arm64]
+        # With rivals it takes long, so each machine does some of the cases.
+        part: ${{ fromJSON(inputs.rivals && '["1/5", "2/5", "3/5", "4/5", "5/5"]' || '["1/1"]') }}
+        include:
+          - { name: linux-x64, os: ubuntu-24.04 }
+          - { name: linux-arm64, os: ubuntu-24.04-arm }
+          - { name: macos-arm64, os: macos-15 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - run: blood build --release -o bsed
+      - if: runner.os == 'Linux'
+        run: sudo locale-gen en_US.UTF-8
+      - if: runner.os == 'macOS'
+        run: brew list gnu-sed >/dev/null 2>&1 || brew install gnu-sed
+      - if: inputs.rivals
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: rivals
+          key: rivals-${{ matrix.name }}-${{ hashFiles('bench/rivals.sh') }}
+      - if: inputs.rivals
+        run: bench/rivals.sh rivals
+      - shell: bash
+        env:
+          RIVALS: ${{ inputs.rivals && 'rivals' || '' }}
+          ONLY: ${{ inputs.only }}
+          RUNS: ${{ inputs.runs || '5' }}
+          SCALE: ${{ inputs.scale || '1' }}
+          PART: ${{ matrix.part }}
+        run: |
+          file=bench-${{ matrix.name }}-${PART%/*}
+          gnu=$(command -v gsed || echo /usr/bin/sed)
+          set -o pipefail
+          python3 bench/bench.py ./bsed --gnu "$gnu" --runs "$RUNS" --scale "$SCALE" ${ONLY:+--only "$ONLY"} ${RIVALS:+--rivals "$RIVALS"} --part "$PART" --json "$file.json" | tee bench.txt || failed=1
+          { echo "### ${{ matrix.name }} $PART"; echo '```'; cat bench.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit ${failed:-0}
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bench-${{ matrix.name }}-${{ strategy.job-index }}
+          path: bench-*.json
