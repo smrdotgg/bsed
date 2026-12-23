@@ -201,8 +201,10 @@ def make(name, scale):
     return path
 
 
-def run(command, locale):
+def run(command, locale, writes):
     """Wall and CPU seconds, or none if it fails."""
+    # Or this one would wait for the disk to be done with what the one before wrote.
+    if writes: os.sync()
     env = {**os.environ, "LC_ALL": locale}
     with open(os.devnull, "rb") as nothing, open(os.devnull, "wb") as null:
         began = time.perf_counter()
@@ -229,7 +231,7 @@ def digest(command, locale):
     return h.hexdigest(), took
 
 
-def compare(tools, commands, locale, runs):
+def compare(tools, commands, locale, runs, writes=False):
     """Results of the first two tools, and by name those of others."""
     seen = [digest(c, locale) for c in commands]
     want = seen[0][0]
@@ -240,7 +242,7 @@ def compare(tools, commands, locale, runs):
     for i in range(runs):
         # Whoever goes first changes, in case one run affects the next.
         for j in sorted(range(len(chosen)), reverse=i % 2):
-            if i < chosen[j][2]: taken[j].append(run(chosen[j][1], locale))
+            if i < chosen[j][2]: taken[j].append(run(chosen[j][1], locale, writes))
     done = {}
     for (t, _, _), s in zip(chosen, taken):
         if None in s: wrong[t] = "fails"
@@ -306,15 +308,15 @@ def main():
         path = make(data, o.scale * share)
         report(name, shown, locale, compare(names, [[t] + options + [path] for t in programs], locale, o.runs))
 
-    def through(name, shown, line, data, locale):
+    def through(name, shown, line, data, locale, writes=False):
         """A case for the shell, in which {0} is the program and {1} the input."""
         if not wanted(f"{name} {shown} {locale}"): return
         path = make(data, o.scale)
-        report(name, shown, locale, compare(names, [["sh", "-c", line.format(shlex.quote(t), shlex.quote(path))] for t in programs], locale, o.runs))
+        report(name, shown, locale, compare(names, [["sh", "-c", line.format(shlex.quote(t), shlex.quote(path))] for t in programs], locale, o.runs, writes))
 
     through("From a pipe", "cat log | sed s/Mozilla/Netscape/", "cat {1} | {0} s/Mozilla/Netscape/", "log", "C")
-    through("Into a file", "sed s/e/E/g prose > out", "{0} s/e/E/g {1} > {1}.out && cat {1}.out", "prose", "C")
-    through("In place", "sed -i 's/ 404 / 404 /' log", "{0} -i 's/ 404 / 404 /' {1}", "log", "C")
+    through("Into a file", "sed s/e/E/g prose > out", "{0} s/e/E/g {1} > {1}.out && cat {1}.out", "prose", "C", True)
+    through("In place", "sed -i 's/ 404 / 404 /' log", "{0} -i 's/ 404 / 404 /' {1}", "log", "C", True)
     if wanted("200 runs on three lines startup"):
         path = os.path.join(HERE, "data", "tiny")
         os.makedirs(os.path.dirname(path), exist_ok=True)

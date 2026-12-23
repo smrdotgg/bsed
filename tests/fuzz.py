@@ -362,7 +362,8 @@ def run(program, args, stdin, files, locale, where, most=0.5):
     for name in sorted(os.listdir(where)):
         with open(os.path.join(where, name), 'rb') as f:
             left[name] = f.read()
-    return p.returncode, p.stdout, p.stderr, left
+    # Newer versions of GNU sed quote names in messages another way.
+    return p.returncode, p.stdout, p.stderr.replace(b'`', b"'"), left
 
 
 def count_stray(r):
