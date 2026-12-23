@@ -217,7 +217,7 @@ pub fn make(s: bsed.script.Script, t: bsed.flow.Tools, ranges: Vec<bsed.script.R
             .None => good = false
         }
     }
-    if p.slips && p.until != FOREVER { good = false }
+    if p.slips && (p.until != FOREVER || p.minds_last) { good = false }
     let triggers = p.triggers.clone()
     Plan { good, stages: if good { move stages } else { [] }, until: p.until, minds_last: p.minds_last, is_free: p.is_free && triggers.is_empty(), has_steps: p.has_steps, triggers: move triggers }
 }
