@@ -19,6 +19,8 @@ pub struct Spaces {
     place: Place
     own: bsed.page.Page
     from: u64
+    /// The current line of the input starts there in `own`, and has nothing after it.
+    line_at: u64
     /// What is held is in `kept` from `kept_from` on. Before that is room for more in front.
     kept: bsed.page.Page
     kept_from: u64
@@ -27,11 +29,13 @@ pub struct Spaces {
     kept_whole: bool
 }
 
+const NOWHERE: u64 = std.u64.MAX
+
 /// Less than this is always copied.
 const LITTLE: u64 = 256
 
 pub fn Spaces.new() -> Spaces {
-    Spaces { place: .Own, own: bsed.page.Page.new(), from: 0, kept: bsed.page.Page.new(), kept_from: 0, whole: true, kept_whole: true }
+    Spaces { place: .Own, own: bsed.page.Page.new(), from: 0, line_at: NOWHERE, kept: bsed.page.Page.new(), kept_from: 0, whole: true, kept_whole: true }
 }
 
 /// Where the text of the pattern space is, among other things: from [[Spaces.lo]] to [[Spaces.hi]].
@@ -75,6 +79,7 @@ pub fn Spaces.turn(mut s: Spaces, mut input: bsed.input.Input, t: bsed.bulk.Tabl
     if from >= to { return }
     let out = if s.place == .Line { input.d.slice_mut(from, to) } else { s.own.d.slice_mut(from, to) }
     t.turn(mut out, 0, to - from)
+    s.line_at = NOWHERE
 }
 
 /// Writes `b` at `at` in the buffer.
@@ -82,6 +87,7 @@ pub fn Spaces.turn(mut s: Spaces, mut input: bsed.input.Input, t: bsed.bulk.Tabl
 pub fn Spaces.set(mut s: Spaces, mut input: bsed.input.Input, at: u64, b: [u8], n: u64) requires n <= b.len() {
     let out = if s.place == .Line { input.d.slice_mut(at, at + n) } else { s.own.d.slice_mut(at, at + n) }
     for i in 0..n { out[i] = b[i] }
+    s.line_at = NOWHERE
 }
 
 /// The pattern space is the line that was just read.
@@ -96,11 +102,13 @@ pub fn Spaces.read(mut s: Spaces, whole: bool) {
 pub fn Spaces.adopt(mut s: Spaces, mut page: bsed.page.Page) {
     std.mem.swap(mut s.own, mut page)
     s.from = 0
+    s.line_at = NOWHERE
     s.place = .Own
 }
 
 /// Gives the pattern space a copy of its own.
 priv fn Spaces.settle(mut s: Spaces, input: bsed.input.Input) {
+    s.line_at = NOWHERE
     if s.place == .Own { return }
     s.own.len = 0
     if s.place == .Line { s.own.push(input.d.view_of(), input.lo, input.hi) } else { s.own.push(s.kept.d.view_of(), s.from, s.kept.len) }
@@ -110,13 +118,19 @@ priv fn Spaces.settle(mut s: Spaces, input: bsed.input.Input) {
 
 /// Drops the text before `at` of the buffer.
 @inline(always)
-pub fn Spaces.cut(mut s: Spaces, mut input: bsed.input.Input, at: u64) { if s.place == .Line { input.lo = at } else { s.from = at } }
+pub fn Spaces.cut(mut s: Spaces, mut input: bsed.input.Input, at: u64) {
+    if s.place == .Line { input.lo = at } else if s.place == .Own && at == s.line_at { s.place = .Line } else { s.from = at }
+}
+
+/// Whether nothing is held, as at the very start.
+pub fn Spaces.holds_nothing(s: Spaces) -> bool { s.kept.len == s.kept_from && s.kept_whole }
 
 /// `z`.
 pub fn Spaces.clear(mut s: Spaces) {
     s.place = .Own
     s.own.len = 0
     s.from = 0
+    s.line_at = NOWHERE
 }
 
 /// Holds nothing.
@@ -130,6 +144,7 @@ pub fn Spaces.release(mut s: Spaces) {
 pub fn Spaces.join_line(mut s: Spaces, input: bsed.input.Input) {
     s.settle(input)
     s.own.push_byte(input.delim)
+    s.line_at = s.own.len
     s.own.push(input.d.view_of(), input.lo, input.hi)
 }
 

@@ -25,6 +25,17 @@ pub struct Facts {
     pub spot: Option<Chars>
     pub left: bsed.hunt.Near
     pub right: bsed.hunt.Near
+    pub twins: Option<Twins>
+}
+
+/// The pattern is `^\(x*\)y\1$`, so it matches where both halves of a text are the same.
+@derive(Copy)
+pub struct Twins {
+    pub between: u8
+    /// The least that a half can have.
+    pub least: u64
+    /// Characters that it can have. That's all of one byte below 0x80, but maybe not newlines.
+    pub of: Chars
 }
 
 /// A set of characters: those of one byte, and whether there may be others.
@@ -33,7 +44,7 @@ pub struct Chars { pub bytes: [u64; 4], pub wide: bool }
 
 /// `starts` and `ends` say whether `^` and `$` mean the ends of a line.
 pub fn gather(p: bsed.syntax.Pattern, n: bsed.nfa.Nfa) -> Facts {
-    let f = Facts { literal: .None, need: .None, empty: false, at_start: false, at_end: false, first: [], last: .None, leader: .None, is_run: false, many: false, spot: .None, left: .Any, right: .Any }
+    let f = Facts { literal: .None, need: .None, empty: false, at_start: false, at_end: false, first: [], last: .None, leader: .None, is_run: false, many: false, spot: .None, left: .Any, right: .Any, twins: .None }
     f.empty = passes(n)
     f.at_start = !leads(n, n.start)
     f.at_end = !comes(n)
@@ -51,6 +62,7 @@ pub fn gather(p: bsed.syntax.Pattern, n: bsed.nfa.Nfa) -> Facts {
         f.many = f.is_run
     }
     if f.is_run { f.spot = f.leader } else { f.find_spot(p, x) }
+    f.twins = twins_of(p)
     if !p.has_stray {
         let s = Search { best: [], odds: std.u64.MAX, run: [], plain: true }
         s.visit(p, p.root, true)
@@ -59,6 +71,27 @@ pub fn gather(p: bsed.syntax.Pattern, n: bsed.nfa.Nfa) -> Facts {
         if !s.best.is_empty() { f.need = .Some(s.best) }
     }
     f
+}
+
+priv fn twins_of(p: bsed.syntax.Pattern) -> Option<Twins> {
+    let n = p.nodes[p.root.to_u64()]
+    if n.kind != .Cat || n.kids.len() != 5 { return .None }
+    let kids = n.kids.map { k => p.nodes[k.to_u64()].clone() }
+    if kids[0].kind != .Assert || !is_start(kids[0].a) || kids[4].kind != .Assert || !is_end(kids[4].a) { return .None }
+    if kids[1].kind != .Group || kids[2].kind != .Byte || kids[3].kind != .Back || kids[3].a != kids[1].a { return .None }
+    let x = kids[1].kids[0]
+    let of = leader_of(p, x)?
+    let least: u64 = 0
+    if p.nodes[x.to_u64()].kind == .Cat {
+        if p.nodes[x.to_u64()].kids.len() != 2 { return .None }
+        x = p.nodes[x.to_u64()].kids[1]
+        least = 1
+    }
+    if p.nodes[x.to_u64()].kind != .Repeat { return .None }
+    least += p.nodes[x.to_u64()].a.to_u64()
+    let newline: u8 = '\n'
+    if (of.bytes[0] | 1u64 << newline) & of.bytes[1] != std.u64.MAX { return .None }
+    .Some(Twins { between: kids[2].a.to_u8(), least, of })
 }
 
 /// Checks whether node `x` is a character with at most one condition on each side.

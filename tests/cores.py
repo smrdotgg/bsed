@@ -24,9 +24,16 @@ WHERE = ['', '', '', '', '/a/', '/1/', '/^$/', '/\\\\$/', '/the/', '$', '$!', '/
 STEPS = ['N', 'N', 'n', 'p', 's/\\n/ /', 's/\\\\\\n//', 's/a/A/g', 's/[0-9]*/<&>/', 's/\\(.*\\)\\n\\(.*\\)/\\2 \\1/', 'P', 'D', 'd', 'y/abc/xyz/', 'G', 'l 30',
          'a\\\nafter', 'i\\\nbefore', 'c\\\ninstead', 'z', 's/^/> /', 'n;n', 's/e/&&/2', 's/\\n.*//', 'ta', 'Tb', '{N;N\n}', '{s/ /_/;n\n}', '$!{N;/1/d\n}',
          ':@;/\\\\$/{N;s/\\\\\\n//;b@\n}', ':@;/^.\\{1,40\\}$/{$!N;s/\\n/ /;t@\n}', ':@;s/\\(.\\)\\([ .]\\)\\(.*\\)$/\\3\\1/;t@']
+# With something left over from most cycles, but not from all.
+KEEPS = ['h', 'H', 'x', 'g', 'G', 'x;G', 'H;x;s/\\n/,/g', '{x;p;x\n}', '$!{H;d\n}', '{H;$!d\n}', '{x;s/^\\n//;s/\\n/ /g\n}', '$!N;P;D', 'N;P;D', '$!N;s/a/b/;P;D', '$!N;/^\\(.*\\)\\n\\1$/!P;D']
+WHOLE = [
+    '$!N;/^\\(.*\\)\\n\\1$/!P;D', '$!N;s/^\\(.*\\)\\n\\1$/\\1/;t;D', '$!N;/^\\([^\\n]*\\)\\n\\1$/!D;s/\\n.*//',
+    '/./{H;$!d\n}\nx;/the/!d;s/^\\n//', '/./{H;d\n}\nx;s/\\n/ /g', ':a;$!N;s/\\n[ab]/ /;ta;P;D', ':a;/\\\\$/{N;s/\\\\\\n//;ta\n}', 'H;$!d;x;s/\\n/,/g',
+    '$!N;$!D', '$!{h;d\n}\nx;G', '/^$/{N;/^\\n$/D\n}', '/the/{x;p;x;G\n}', '/^$/!{H;d\n}\n/^$/{x;s/\\n/|/g;G\n}', '$!N;$!N;s/\\n/+/g', '$!N;$!N;P;D', 'x;/^$/d', 'x;$G', '/0$/{x;d\n}\nH;x;s/\\n/ /;h;d',
+]
 
 # These have gone wrong before.
-KNOWN = [('/^$/,${/a/d\n}', 'prose'), ('1,${/a/d;s/1/one/g\n}', 'prose')]
+KNOWN = [('/^$/,${/a/d\n}', 'prose'), ('1,${/a/d;s/1/one/g\n}', 'prose')] + [(s, f) for s in WHOLE[:4] for f in ('prose', 'numbers', 'blank')]
 
 
 def make(r, where):
@@ -70,9 +77,12 @@ def ranges(r):
 
 def steps(r, names):
     """Commands that take lines as they go."""
+    if r.random() < .3:
+        return r.choice(WHOLE), r.choice(names)
     script = []
+    steps = STEPS + KEEPS * r.choice([0, 1, 3])
     for i in range(r.randint(1, 5)):
-        step = r.choice(STEPS).replace('@', str(i))
+        step = r.choice(steps).replace('@', str(i))
         # A label can't have an address.
         script.append(step if step[0] == ':' else r.choice(WHERE) + step)
     script = '\n'.join(script)

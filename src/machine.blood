@@ -94,6 +94,8 @@ pub struct Machine {
     counts: bool
     /// Nothing is left over from one cycle to the next.
     loose: bool
+    /// It has a `t` or a `T`.
+    asks: bool
     plan: bsed.plan.Plan
     tools: bsed.flow.Tools
     front: bsed.page.Page
@@ -120,31 +122,20 @@ priv struct Gap { moves: u64, from: u64, to: u64 }
 
 const NO_GAP: Gap = Gap { moves: std.u64.MAX, from: 0, to: 0 }
 
-/// Whether nothing is left over from one cycle to the next, no matter which lines there are, and a
-/// cycle takes only so many.
+/// Whether cycles depend only on what is in the pattern space and held, and on the lines that follow.
+/// It mustn't be certain that all lines end up in one cycle.
 priv fn is_loose(s: bsed.script.Script, codes: Vec<Code>) -> bool {
-    let shows_first = false
-    let goes_on = false
     for i in 0..s.commands.len() {
         let c = s.commands[i]
         let simple = match c.from { .Always | .Last | .Match { which: _ } => true, _ => false } && c.to is .Nowhere
         let known = match c.name {
-            '{' | '}' | ':' | 'p' | 'd' | 'b' | 't' | 'T' | 'n' | 'N' | 'g' | 'G' | 'z' | 'y' | 'l' | 'a' | 'i' | 'c' => true
+            '{' | '}' | ':' | 'p' | 'P' | 'd' | 'D' | 'b' | 't' | 'T' | 'n' | 'N' | 'g' | 'G' | 'h' | 'H' | 'x' | 'z' | 'y' | 'l' | 'a' | 'i' | 'c' => true
             's' => !s.edits[c.which].run && s.edits[c.which].output.is_none()
-            'P' => {
-                shows_first = true
-                true
-            }
-            'D' => {
-                goes_on = true
-                true
-            }
             _ => false
         }
         if !simple || !known || codes[i].gathers { return false }
     }
-    // With both, there are lines left over most of the time.
-    !shows_first || !goes_on
+    true
 }
 
 priv fn code_of(s: bsed.script.Script, i: u64) -> Code {
@@ -215,7 +206,7 @@ pub fn Machine.new(move o: Options, move s: bsed.script.Script, files: Vec<std.b
         gaps: Vec.filled(s.regexes.len(), NO_GAP), touched: false, lulls: Vec.filled(s.regexes.len(), NO_GAP), pause: 0, dull: 0,
         ranges: Vec.filled(n, bsed.script.Range { phase: .Idle, end: 0 }), last: bsed.script.AGAIN, replaced: false, later: [], groups: [],
         readers: move readers, draft: .None, failed: false,
-        glides, counts, loose, plan: bsed.plan.Plan.none(), tools: move tools, front: bsed.page.Page.new(), back: bsed.page.Page.new(), shared: 0,
+        glides, counts, loose, asks: s.commands.any { c => c.name == 't' || c.name == 'T' }, plan: bsed.plan.Plan.none(), tools: move tools, front: bsed.page.Page.new(), back: bsed.page.Page.new(), shared: 0,
     }
 }
 
@@ -236,7 +227,7 @@ priv fn Machine.run_all(mut m: Machine) -> u8 needs { std.os.Libc, std.tasks.Tas
     if m.o.debug { m.trace_script()? }
     let code: u8 = 0
     loop {
-        if m.loose && m.shared != m.input.next { m.relay()? }
+        if m.loose && m.shared != m.input.next && m.is_clean(false) { m.relay()? }
         if m.glides { m.glide()? }
         if !m.next_line()? { break }
         if m.o.debug { m.trace_input()? }
@@ -244,6 +235,11 @@ priv fn Machine.run_all(mut m: Machine) -> u8 needs { std.os.Libc, std.tasks.Tas
         while outcome is .Again {
             outcome = m.cycle()?
             m.finish_cycle(outcome)?
+            if outcome is .Again && m.loose && m.shared != m.input.next && m.is_clean(true) {
+                // Others can help from here on.
+                m.input.untake()
+                break
+            }
         }
         if outcome is .Quit { code: c, print: _ } {
             code = c
@@ -407,25 +403,45 @@ pub fn Machine.leg(mut m: Machine, raw: i32, from: u64, stop: u64, late: bool, p
     m.main_open = false
     m.pause = 0
     m.later.clear()
+    m.space.release()
     if late { let _ = m.take(false)? }
     let k: u64 = 0
-    while !m.input.is_past() {
-        let at = m.input.offset()
-        while k < places.len() && places[k].at < at { k += 1 }
-        if k < places.len() && places[k].at == at { break }
-        if marks.len() < bsed.relay.MARKS { marks.push(bsed.relay.Mark { at, printed: m.streams[0].d.len }) } else {
-            m.glide()?
-            if m.input.is_past() { break }
+    let at = m.input.offset()
+    // The pattern space has something for the next cycle.
+    let goes_on = false
+    loop {
+        if m.is_clean(goes_on) {
+            at = if goes_on { m.input.offset_of_line() } else { m.input.offset() }
+            if at >= stop { break }
+            while k < places.len() && places[k].at < at { k += 1 }
+            if k < places.len() && places[k].at == at { break }
+            if marks.len() < bsed.relay.MARKS { marks.push(bsed.relay.Mark { at, printed: m.streams[0].d.len }) } else if !goes_on {
+                m.glide()?
+                at = m.input.offset()
+                if at >= stop { break }
+            }
         }
-        if !m.take(false)? { break }
-        m.start_line()
-        let outcome: Outcome = .Again
-        while outcome is .Again {
-            outcome = m.cycle()?
-            m.finish_cycle(outcome)?
+        if !goes_on {
+            if !m.take(false)? {
+                at = m.input.offset()
+                break
+            }
+            m.start_line()
         }
+        let outcome = m.cycle()?
+        m.finish_cycle(outcome)?
+        goes_on = outcome is .Again
     }
-    bsed.relay.Reached { at: m.input.offset(), open: m.main_open }
+    bsed.relay.Reached { at, open: m.main_open }
+}
+
+/// Whether nothing is left over from what came before, so that the next cycle is like one that starts
+/// with the next line, or with the current one if it `goes_on`.
+@inline
+priv fn Machine.is_clean(m: Machine, goes_on: bool) -> bool {
+    if !m.space.holds_nothing() { return false }
+    if !goes_on { return true }
+    m.space.is_line() && m.space.whole && !m.touched && !(m.replaced && m.asks) && m.later.is_empty() && !bsed.bulk.has(m.input.d.view_range(m.input.lo, m.input.hi), m.o.delim)
 }
 
 /// Hands over what it has printed.
@@ -931,7 +947,9 @@ priv fn Machine.cycle(mut m: Machine) -> Outcome needs { std.os.Libc, std.sys.Pr
                 let hi = m.space.hi(m.input)
                 let p = std.bytes.find_byte(m.space.buffer(m.input), m.space.lo(m.input), hi, m.o.delim)
                 if p == hi { return .Drop }
+                let was_line = m.space.is_line()
                 m.space.cut(mut m.input, p + 1)
+                if m.space.is_line() && !was_line { m.touched = false }
                 return .Again
             }
             'P' => m.print_pattern(true)?

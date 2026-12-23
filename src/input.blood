@@ -112,6 +112,16 @@ pub fn Input.begin_at(mut r: Input, raw: i32, from: u64, stop: u64) {
 /// The offset in the file of what comes next, if this is one of several.
 pub fn Input.offset(r: Input) -> u64 { r.place - std.num.min(r.end - r.at, r.place) }
 
+/// The offset in the file of the current line.
+pub fn Input.offset_of_line(r: Input) -> u64 { r.offset() - (r.at - r.lo) }
+
+/// Goes back to where the current line starts, so that it's the next one again.
+pub fn Input.untake(mut r: Input) {
+    r.at = r.lo
+    r.near = FAR
+    r.line -= 1
+}
+
 /// Whether what comes next is for someone else.
 @inline
 pub fn Input.is_past(r: Input) -> bool { r.shares && r.offset() >= r.stop }
