@@ -4,7 +4,7 @@
 usage: bench/bench.py BSED [--gnu SED] [--rivals DIR] [--runs N] [--scale X] [--only TEXT]... [--part I/N] [--json FILE]
 
 Runs alternate between the programs, output goes to /dev/null unless a case says otherwise, and
-inputs are in the page cache. Each case first checks that both print the same bytes. The figures
+inputs are in the page cache. Each case first checks that both print or write the same bytes. The figures
 are medians of --runs runs, or five times as many if one takes less than a tenth of a second.
 
 --rivals adds the programs in a folder, such as rivals.sh makes. Only those that print the same as
@@ -203,10 +203,12 @@ def make(name, scale, folder=os.path.join(HERE, "data")):
     return path
 
 
-def run(command, locale, writes):
+def run(command, locale, ready):
     """Wall and CPU seconds, or none if it fails."""
-    # Or this one would wait for the disk to be done with what the one before wrote.
-    if writes: os.sync()
+    if ready:
+        ready()
+        # Or this one would wait for the disk to be done with what was written before.
+        os.sync()
     env = {**os.environ, "LC_ALL": locale}
     with open(os.devnull, "rb") as nothing, open(os.devnull, "wb") as null:
         began = time.perf_counter()
@@ -218,9 +220,10 @@ def run(command, locale, writes):
     return wall, use.ru_utime + use.ru_stime
 
 
-def digest(command, locale):
-    """The hash of what it prints and how long that took, or none if it fails."""
+def digest(command, locale, ready, file):
+    """The hash of what it prints or writes to `file` and how long that took, or what's wrong."""
     h = hashlib.sha256()
+    if ready: ready()
     began = time.perf_counter()
     with subprocess.Popen(command, env={**os.environ, "LC_ALL": locale}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as p:
         # A program that hangs shouldn't stop the rest.
@@ -230,12 +233,15 @@ def digest(command, locale):
         timer.cancel()
     took = time.perf_counter() - began
     if p.returncode: return ("slow" if took >= LIMIT else "fails"), took
+    if file:
+        with open(file, "rb") as f:
+            while block := f.read(1 << 20): h.update(block)
     return h.hexdigest(), took
 
 
-def compare(tools, commands, locale, runs, writes=False):
-    """Results of the first two tools, and by name those of others."""
-    seen = [digest(c, locale) for c in commands]
+def compare(tools, commands, locale, runs, ready=None, file=None):
+    """Results of the first two tools, and by name those of others. `ready` is called before each run, and `file` is what they write."""
+    seen = [digest(c, locale, ready, file) for c in commands]
     want = seen[0][0]
     wrong = {t: d if d in ("slow", "fails") else "differs" for t, (d, _) in zip(tools, seen) if d != want}
     # Slow ones don't need as many runs, and in the time of fast ones there is more chance.
@@ -244,7 +250,7 @@ def compare(tools, commands, locale, runs, writes=False):
     for i in range(max((n for _, _, n in chosen), default=0)):
         # Whoever goes first changes, in case one run affects the next.
         for j in sorted(range(len(chosen)), reverse=i % 2):
-            if i < chosen[j][2]: taken[j].append(run(chosen[j][1], locale, writes))
+            if i < chosen[j][2]: taken[j].append(run(chosen[j][1], locale, ready))
     done = {}
     for (t, _, _), s in zip(chosen, taken):
         if None in s: wrong[t] = "fails"
@@ -313,16 +319,27 @@ def main():
     memory = tempfile.mkdtemp(dir="/dev/shm") if os.path.isdir("/dev/shm") else None
     if memory: atexit.register(shutil.rmtree, memory, True)
 
-    def through(name, shown, line, data, locale, writes=False):
-        """A case for the shell, in which {0} is the program and {1} the input."""
+    def through(name, shown, line, data, locale, target=None, again=False):
+        """A case for the shell, in which {0} is the program and {1} the input. {2} is a file to write, which
+        starts as a copy of the input that nobody has touched for long if `again` says so."""
         if not wanted(f"{name} {shown} {locale}"): return
         # In memory if possible, as the disks of rented machines differ more from one minute to the next than programs do.
-        path = make(data, o.scale, memory) if writes and memory else make(data, o.scale)
-        report(name, shown, locale, compare(names, [["sh", "-c", line.format(shlex.quote(t), shlex.quote(path))] for t in programs], locale, o.runs, writes))
+        path = make(data, o.scale, memory) if target and memory else make(data, o.scale)
+        file = f"{path}.{target}" if target else ""
+
+        def ready():
+            if os.path.exists(file): os.remove(file)
+            if again:
+                shutil.copyfile(path, file)
+                os.utime(file, (1e9, 1e9))
+
+        lines = [["sh", "-c", line.format(*map(shlex.quote, (t, path, file)))] for t in programs]
+        report(name, shown, locale, compare(names, lines, locale, o.runs, ready if target else None, file))
+        if target: os.remove(file)
 
     through("From a pipe", "cat log | sed s/Mozilla/Netscape/", "cat {1} | {0} s/Mozilla/Netscape/", "log", "C")
-    through("Into a file", "sed s/e/E/g prose > out", "{0} s/e/E/g {1} > {1}.out && cat {1}.out", "prose", "C", True)
-    through("In place", "sed -i 's/ 404 / 404 /' log", "{0} -i 's/ 404 / 404 /' {1}", "log", "C", True)
+    through("Into a file", "sed s/e/E/g prose > out", "{0} s/e/E/g {1} > {2}", "prose", "C", "out")
+    through("In place", "sed -i 's/ 404 / 410 /' log", "{0} -i 's/ 404 / 410 /' {2}", "log", "C", "edited", True)
     if wanted("200 runs on three lines startup"):
         path = os.path.join(HERE, "data", "tiny")
         os.makedirs(os.path.dirname(path), exist_ok=True)
