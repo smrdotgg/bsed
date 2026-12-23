@@ -39,14 +39,30 @@ jobs:
           CPU: ${{ matrix.cpu }}
         run: |
           if [ -n "$CPU" ]; then export BLOOD_CPU=$CPU; fi
-          blood build --release -o bsed
-      - name: Runs with glibc 2.34
+          ./build.sh
+      - name: Runs on any Linux
         if: runner.os == 'Linux'
         run: |
-          newest=$(objdump -T bsed | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1); echo "$newest"
-          [ "$(printf '%s\n' "$newest" GLIBC_2.34 | sort -V | tail -1)" = GLIBC_2.34 ]
-          docker run --rm -v "$PWD:/b" rockylinux:9 sh -c 'ldd --version | head -1; [ "$(echo cat | /b/bsed s/c/b/)" = bat ]'
-      - run: tar -czf "bsed-${{ matrix.name }}.tar.gz" bsed LICENSE
+          ldd bsed 2>&1 | grep -E 'statically linked|not a dynamic executable'
+          cat > try.sh <<'EOF'
+          set -e
+          [ "$(echo cat | /b/bsed s/c/b/)" = bat ]
+          [ "$(echo é | LC_ALL=C.UTF-8 /b/bsed 's/^.$/one/')" = one ]
+          [ "$(echo É | LC_ALL=C.UTF-8 /b/bsed 's/./\L&/')" = é ]
+          seq 300000 | /b/bsed -n '$!N;s/\n/ /;$p'
+          EOF
+          for image in alpine:3 ubuntu:18.04 ubuntu:20.04 debian:12 rockylinux:8 rockylinux:9 fedora:latest; do
+            echo "$image"; docker run --rm -v "$PWD:/b" "$image" sh /b/try.sh
+          done
+      - run: |
+          mkdir -p archive && cp bsed LICENSE archive
+          if [ "$RUNNER_OS" = Linux ]; then
+            cp /usr/share/common-licenses/LGPL-2.1 archive/LICENSE.glibc
+            version=$(dpkg-query -W -f '${source:Version}' libc6-dev)
+            sed -i "1i This program contains the GNU C Library, glibc $version of Ubuntu, which has the license below.\nIts source is at https://launchpad.net/ubuntu/+source/glibc/$version. To link bsed with another\nversion, run build.sh from https://github.com/$GITHUB_REPOSITORY there.\n" archive/LICENSE.glibc
+            head -5 archive/LICENSE.glibc
+          fi
+          tar -czf "bsed-${{ matrix.name }}.tar.gz" -C archive $(ls archive)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bsed-${{ matrix.name }}
@@ -110,6 +126,6 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/$GH_REPO/main/install.sh | sh
           \`\`\`
 
-          Or unpack one of the archives below. The Linux ones need glibc 2.34 or later: Ubuntu 22.04, Debian 12, Fedora 35, RHEL 9. The macOS one is for Apple silicon and macOS 15 or later.
+          Or unpack one of the archives below. The Linux ones run on any distribution, "baseline" ones also on processors without AVX2 or Armv8.2. The macOS one is for Apple silicon and macOS 15 or later.
           EOF
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "bsed ${GITHUB_REF_NAME#v}" --notes-file notes.md --generate-notes bsed-*.tar.gz SHA256SUMS

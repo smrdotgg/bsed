@@ -30,7 +30,13 @@ pub enum Encoding {
 pub const NONE: u32 = std.u32.MAX
 
 @derive(Copy)
-pub struct Locale { pub encoding: Encoding }
+pub struct Locale {
+    pub encoding: Encoding
+    /// The C library has no such locale, so Blood's tables have to do.
+    bare: bool
+}
+
+pub fn Locale.new(encoding: Encoding) -> Locale { Locale { encoding, bare: false } }
 
 /// The variable that decides a category, as the C library reads them.
 priv fn setting() -> str needs { std.sys.Env } {
@@ -40,17 +46,22 @@ priv fn setting() -> str needs { std.sys.Env } {
     "C"
 }
 
-/// Adopts the environment's locale. If the C library doesn't have it, that leaves `C`.
-pub fn Locale.from_env() -> Locale needs { C, std.sys.Env } {
+/// Adopts the environment's locale. If the C library doesn't have it, that leaves `C`, except where
+/// there are no locales at all, such as on Alpine.
+pub fn Locale.from_env() -> Locale needs { C, std.sys.Env, std.os.Libc } {
     let name = setting()
-    if name == "C" || name == "POSIX" { return Locale { encoding: .Ascii } }
+    if name == "C" || name == "POSIX" { return Locale.new(.Ascii) }
     let mac = std.os.target() is .MacOs
-    if C.setlocale(if mac { 2 } else { 0 }, .Some(c"")).is_none() { return Locale { encoding: .Ascii } }
+    if C.setlocale(if mac { 2 } else { 0 }, .Some(c"")).is_none() {
+        let wide = name.ends_with(".UTF-8") || name.ends_with(".utf8") || name.ends_with(".utf-8") || name.ends_with(".UTF8")
+        let bare = !mac && wide && try { std.os.exists("/usr/lib/locale")? } is .Ok(false)
+        return Locale { encoding: if bare { .Utf8 } else { .Ascii }, bare }
+    }
     let codeset = match C.nl_langinfo(if mac { 0 } else { 14 }) {
         .Some(c) => c.to_str() ?? ""
         .None => ""
     }
-    Locale { encoding: encoding_of(codeset) }
+    Locale.new(encoding_of(codeset))
 }
 
 priv fn encoding_of(codeset: str) -> Encoding {
@@ -144,11 +155,13 @@ pub fn Locale.push(l: Locale, code: u32, mut out: std.bytes.Bytes) needs { C } {
 
 pub fn Locale.upper(l: Locale, c: u32) -> u32 needs { C } {
     if l.encoding == .Ascii { return if c >= 'a' && c <= 'z' { c - 32 } else { c } }
+    if l.bare { return if std.text.Char.check(c) is .Some(x) { std.text.upper_char(x) } else { c } }
     if c == NONE { c } else { C.towupper(c) }
 }
 
 pub fn Locale.lower(l: Locale, c: u32) -> u32 needs { C } {
     if l.encoding == .Ascii { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+    if l.bare { return if std.text.Char.check(c) is .Some(x) { std.text.lower_char(x) } else { c } }
     if c == NONE { c } else { C.towlower(c) }
 }
 
@@ -189,10 +202,32 @@ priv fn in_ascii(k: Class, c: u32) -> bool {
     }
 }
 
+/// The same beyond ASCII, without the C library.
+priv fn in_unicode(k: Class, code: u32) -> bool {
+    let .Some(c) = std.text.Char.check(code) else { return false }
+    let control = c < 0xA0 || c == 0x2028 || c == 0x2029
+    // Those that lines don't break at don't count.
+    let space = std.text.is_whitespace(c) && c != 0x85 && c != 0xA0 && c != 0x2007 && c != 0x202F
+    match k {
+        .Upper => std.text.lower_char(c) != c
+        .Lower => std.text.upper_char(c) != c
+        .Digit | .Xdigit => false
+        .Space => space
+        .Punct => !control && !space && !std.text.is_alphanumeric(c)
+        // As for the GNU C library, digits other than ours are letters.
+        .Alpha | .Alnum => std.text.is_alphanumeric(c)
+        .Print => !control
+        .Graph => !control && !space
+        .Cntrl => control
+        .Blank => space && !control
+    }
+}
+
 /// Whether a character is in a class.
 pub fn Locale.is(l: Locale, c: u32, k: Class) -> bool needs { C } {
     if c < 0x80 { return in_ascii(k, c) }
     if l.encoding == .Ascii || c == NONE { return false }
+    if l.bare { return in_unicode(k, c) }
     let name = match k {
         .Alpha => c"alpha"
         .Upper => c"upper"

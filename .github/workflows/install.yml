@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: ["debian:12", "debian:13", "fedora:latest", "rockylinux:9", "amazonlinux:2023", "opensuse/tumbleweed", "archlinux:latest"]
+        image: ["alpine:latest", "ubuntu:20.04", "debian:12", "debian:13", "fedora:latest", "rockylinux:8", "amazonlinux:2023", "opensuse/tumbleweed", "archlinux:latest"]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -44,10 +44,10 @@ jobs:
         run: sleep 60
       - run: |
           cat > try.sh <<'EOF'
-          command -v curl >/dev/null || { apt-get update -q && apt-get install -yq curl ca-certificates; } >/dev/null 2>&1
+          command -v curl >/dev/null || command -v wget >/dev/null || { apt-get update -q && apt-get install -yq curl ca-certificates; } >/dev/null 2>&1
           command -v tar >/dev/null || { dnf install -yq tar gzip || zypper -q install -y tar gzip; } >/dev/null 2>&1
           set -e
           curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sh
           test "$(echo cat | ~/.local/bin/bsed 's/c/b/')" = bat
           EOF
-          docker run --rm -v "$PWD/try.sh:/try.sh" "${{ matrix.image }}" bash /try.sh
+          docker run --rm -v "$PWD/try.sh:/try.sh" "${{ matrix.image }}" sh /try.sh

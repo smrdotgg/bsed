@@ -52,7 +52,7 @@ main() {
     [ -n "$want" ] && [ "$(checksum "$tmp/bsed.tar.gz")" = "$want" ] || fail "the download is damaged: its checksum is wrong"
     tar -xzf "$tmp/bsed.tar.gz" -C "$tmp" bsed
     version=$("$tmp/bsed" --version 2>"$tmp/error" | head -1 | cut -d" " -f1,2) || true
-    [ -n "$version" ] || fail "it doesn't run here: $(head -1 "$tmp/error"). It needs glibc 2.34 or later on Linux, and macOS 15 or later on a Mac"
+    [ -n "$version" ] || fail "it doesn't run here: $(head -1 "$tmp/error"). On a Mac it needs macOS 15 or later"
 
     mkdir -p "$dir"
     # Replaces a running one safely.

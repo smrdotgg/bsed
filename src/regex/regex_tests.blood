@@ -2,7 +2,7 @@ namespace bsed.regex
 
 /// The match and groups of a pattern in a text, like `2-5 3-4 -`, looked for in both ways.
 priv fn shown(pattern: str, text: str, extended: bool, encoding: bsed.locale.Encoding) -> str needs { bsed.locale.C } fails { bsed.syntax.Bad } {
-    let l = bsed.locale.Locale { encoding }
+    let l = bsed.locale.Locale.new(encoding)
     let o = Options { extended, fold: false, multiline: false, posix: false, lenient: false, delim: '\n' }
     let p = std.bytes.of_str(pattern)
     let r = Regex.new(p, o, l)?

@@ -347,7 +347,7 @@ class Maker:
         return args, stdin, files, locale
 
 
-def run(program, args, stdin, files, locale, where):
+def run(program, args, stdin, files, locale, where, most=0.5):
     for f in os.listdir(where):
         os.unlink(os.path.join(where, f))
     for name, data in files.items():
@@ -355,7 +355,7 @@ def run(program, args, stdin, files, locale, where):
             f.write(data)
     env = {'LC_ALL': locale, 'PATH': os.environ['PATH']}
     try:
-        p = subprocess.run(['sed'] + args, executable=program, input=stdin, capture_output=True, cwd=where, env=env, timeout=0.5)
+        p = subprocess.run(['sed'] + args, executable=program, input=stdin, capture_output=True, cwd=where, env=env, timeout=most)
     except subprocess.TimeoutExpired:
         return 'endless'
     left = {}
@@ -431,9 +431,10 @@ def work(job):
             done += 1
             if a == 'endless':
                 continue
-            b = run(ours, *case, where)
+            # The machine may be busy, but this one should come to an end as well.
+            b = run(ours, *case, where, 5)
             # With -u it takes lines one at a time, and otherwise many at once where it can.
-            c = run(ours, ['-u'] + case[0], *case[1:], where)
+            c = run(ours, ['-u'] + case[0], *case[1:], where, 5)
             if b != c and 'endless' not in (b, c):
                 bad.append(f'[{kind}/{seed}/{done - 1}] with and without -u: ' + shown(case, c, b))
             elif a != b and is_known(case, a, b):

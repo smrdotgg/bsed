@@ -90,7 +90,7 @@ pub fn index_of(s: bsed.nfa.Side) -> u64 {
 /// One that isn't for any pattern yet.
 pub fn Auto.blank() -> Auto {
     Auto {
-        ready: false, back: false, floating: false, edge: 256, l: bsed.locale.Locale { encoding: .Ascii }, puzzled: false,
+        ready: false, back: false, floating: false, edge: 256, l: bsed.locale.Locale.new(.Ascii), puzzled: false,
         sides: [.Other; 256], classes: [0; 256], shift: 0,
         table: [], hits: [], side: [], bounds: [], items: [], twin: [], known: Map.new(), tails: [], known_tails: Map.new(),
         starts: [UNKNOWN; 4], age: 0, seen: [], stamp: 0, stack: [], fresh: [], reach: 0,
