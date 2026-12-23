@@ -222,7 +222,7 @@ priv fn find_line(mut rx: Vec<bsed.regex.Regex>, which: u32, d: [u8], at: u64, t
     let m = line
     if at >= to || !rx[which.to_u64()].next(d, at, to, mut c, mut m) { return false }
     let from = if m.from <= at { at } else { std.num.max(at, bsed.regex.line_start(d, m.from, delim)) }
-    line = bsed.regex.Span { from, to: std.bytes.find_byte(d, m.to, to, delim) + 1 }
+    line = bsed.regex.Span { from, to: bsed.regex.line_end(d, m.to, to, delim) }
     true
 }
 
@@ -336,7 +336,7 @@ priv fn Stage.work(mut s: Stage, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<
                 let text = t.texts[s.command].view_of()
                 let at = r.from
                 while at < r.to {
-                    let end = std.bytes.find_byte(d, at, r.to, t.delim) + 1
+                    let end = bsed.regex.line_end(d, at, r.to, t.delim)
                     match s.act {
                         .Twice => {
                             out.push(d, copied, end)
@@ -418,7 +418,7 @@ pub fn Tools.put_in(mut t: Tools, which: u64, d: [u8], mut out: bsed.page.Page) 
         if i < t.groups.len() {
             let from = t.groups[i]
             let end = t.groups[i + 1]
-            if from != NOWHERE && from < end { out.push(d, from, end) }
+            if bsed.replace.is_there(from, end) { out.push(d, from, end) }
         }
     }
 }
@@ -431,7 +431,7 @@ priv fn turn(mut t: Tools, which: u64, d: [u8], mut out: bsed.page.Page) needs {
         for p in t.edits[which].parts {
             if p.group is .Some(g) {
                 let i = 2 * g.to_u64()
-                if i + 1 < t.groups.len() && t.groups[i] != NOWHERE && t.groups[i] < t.groups[i + 1] && std.bytes.find_non_ascii(d, t.groups[i], t.groups[i + 1]) < t.groups[i + 1] { good = false }
+                if i + 1 < t.groups.len() && bsed.replace.is_there(t.groups[i], t.groups[i + 1]) && std.bytes.find_non_ascii(d, t.groups[i], t.groups[i + 1]) < t.groups[i + 1] { good = false }
             }
             if std.bytes.find_non_ascii(p.text.view_of(), 0, p.text.len()) < p.text.len() { good = false }
         }
@@ -448,7 +448,7 @@ priv fn turn(mut t: Tools, which: u64, d: [u8], mut out: bsed.page.Page) needs {
         put_turned(t.upper, t.lower, p.text.view_of(), 0, p.text.len(), keep, mut once, mut out)
         if p.group is .Some(g) {
             let i = 2 * g.to_u64()
-            if i + 1 < t.groups.len() && t.groups[i] != NOWHERE { put_turned(t.upper, t.lower, d, t.groups[i], t.groups[i + 1], keep, mut once, mut out) }
+            if i + 1 < t.groups.len() && bsed.replace.is_there(t.groups[i], t.groups[i + 1]) { put_turned(t.upper, t.lower, d, t.groups[i], t.groups[i + 1], keep, mut once, mut out) }
         }
         if p.turn is .Some(x) {
             if x == .NextUpper || x == .NextLower { once = x } else {
@@ -487,7 +487,7 @@ priv fn edit(mut r: bsed.regex.Regex, mut t: Tools, which: u64, show: Show, d: [
     let any = false
     if number > 1 || show != .All {
         while at < to && r.next(d, at, to, mut c, mut m) {
-            let end = std.bytes.find_byte(d, m.to, to, t.delim) + 1
+            let end = bsed.regex.line_end(d, m.to, to, t.delim)
             let start = if m.from <= at { at } else { std.num.max(at, bsed.regex.line_start(d, m.from, t.delim)) }
             if edit_line(mut r, mut t, which, show, d, start, end, m, mut c, mut copied, mut out) { any = true }
             at = end
@@ -514,7 +514,7 @@ priv fn edit(mut r: bsed.regex.Regex, mut t: Tools, which: u64, show: Show, d: [
             copied = m.to
             last = m.to
             if !every {
-                at = std.bytes.find_byte(d, at, to, t.delim) + 1
+                at = bsed.regex.line_end(d, at, to, t.delim)
                 continue
             }
         }
@@ -582,7 +582,7 @@ priv fn edit_simply(mut r: bsed.regex.Regex, t: Tools, which: u64, d: [u8], from
                 done = m.to
                 last = m.to
                 if !every {
-                    at = std.bytes.find_byte(d, at, to, t.delim) + 1
+                    at = bsed.regex.line_end(d, at, to, t.delim)
                     continue
                 }
             }

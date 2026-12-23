@@ -1,0 +1,109 @@
+/// An open file as if it was in memory, so that nobody has to copy it there.
+///
+/// The text can change at any time then, which most code isn't made for: finding a line twice can give
+/// two answers, and `requires` ends the program over that. So this is only for files that nobody has
+/// touched for a while. Should one change all the same, [[View.is_whole]] tells that what was seen
+/// can't be relied on.
+///
+/// A file can also get shorter, and looking at what is gone would be the end, too. So a signal handler
+/// puts empty pages there and leaves a mark.
+namespace bsed.view
+
+/// What the signal handler calls.
+pub extern service Patch {
+    fn peek(@ptr mut out: [u64], from: u64, n: std.ffi.CSize) -> u64 = "memcpy";
+    fn mmap(at: u64, n: std.ffi.CSize, access: i32, flags: i32, raw: i32, from: i64) -> i64 = "mmap";
+    fn getpagesize() -> i32 = "getpagesize";
+    fn mark(new: i32) -> i32 = "setlogmask";
+    fn reset(which: i32, how: u64) -> u64 = "signal";
+}
+
+const LINUX: bool = std.os.linux()
+const SIGBUS: i32 = if LINUX { 7 } else { 10 }
+/// Where a `sigaction` has its flags, in words, and the one for handlers that take an address.
+const FLAGS: u64 = if LINUX { 34 } else { 3 }
+const SA_SIGINFO: u32 = if LINUX { 4 } else { 0x40 }
+/// Where a `siginfo_t` has the address, and the reason for a page that a file doesn't have.
+const ADDRESS: u64 = if LINUX { 16 } else { 24 }
+const BUS_ADRERR: u64 = 2
+const PRIVATE_FIXED_EMPTY: i32 = if LINUX { 0x32 } else { 0x1012 }
+/// What the mark is at first, and what the handler makes of it.
+const FINE: i32 = 0xFF
+const TORN: i32 = 1
+
+/// For how many seconds a file has to be left alone. A log that is still being written isn't.
+const QUIET: i64 = 2
+
+/// Runs when a page of a mapped file can't be read.
+@c_fn("bsed_patch_page", signal_safe: true) @overflow(wrap)
+priv fn patch_page(which: i32, info: u64, _: u64) needs { Patch } {
+    let words: [u64; 4] = [0; 4]
+    let _ = Patch.peek(mut words, info, std.ffi.CSize.from_u64(32))
+    let _ = Patch.mark(TORN)
+    let size = Patch.getpagesize().to_u64()
+    let page = words[ADDRESS / 8] & ~(size - 1)
+    // For anything else, the same happens again and ends the program.
+    if words[1] & 0xFFFFFFFF != BUS_ADRERR || Patch.mmap(page, std.ffi.CSize.from_u64(size), 1, PRIVATE_FIXED_EMPTY, -1, 0) == -1 { let _ = Patch.reset(which, 0) }
+}
+
+pub linear struct View {
+    map: std.ReadMap
+    raw: i32
+    /// The size of the file, and when it was last written to.
+    size: i64
+    time: std.os.Timespec
+    used: std.sync.Atomic<bool>
+}
+
+/// The first `len` bytes of a file. [[View.is_whole]] is false if the system can't do that, or if it's
+/// better not to.
+pub fn View.new(raw: i32, len: u64) -> View needs { std.os.Libc, bsed.posix.Calls } {
+    let v = View { map: std.ReadMap.empty(), raw, size: 0, time: std.os.Timespec { sec: 0, nsec: 0 }, used: std.sync.Atomic.new(false) }
+    let .Ok(st) = try { bsed.posix.look(raw)? } else { return v }
+    v.size = std.sys.stat_size(st)
+    v.time = std.sys.stat_mtime(st)
+    if v.size < len.to_i64() || bsed.posix.Calls.time(0) - v.time.sec <= QUIET { return v }
+    listen()
+    let fd = std.os.from_raw(raw)
+    let map = try { std.os.mmap_ro_fd(fd.borrow(), len)? }
+    let _ = std.os.into_raw(move fd)
+    if move map is .Ok(m) {
+        let m = move m
+        std.mem.swap(mut v.map, mut m)
+        let _ = try { m.close()? }
+        v.used.store(true, .Relaxed)
+    }
+    v
+}
+
+/// Has the signal handler called.
+priv fn listen() needs { bsed.posix.Calls } {
+    let _ = bsed.posix.Calls.mark(FINE)
+    let old: [u32; 64] = [0; 64]
+    let _ = bsed.posix.Calls.signal(SIGBUS, bsed.posix.Calls.patch_page())
+    let _ = bsed.posix.Calls.sigaction(SIGBUS, .None, mut old)
+    old[FLAGS] |= SA_SIGINFO
+    let new = old
+    let _ = bsed.posix.Calls.sigaction(SIGBUS, .Some(new), mut old)
+}
+
+pub fn View.text(v: View) -> [u8] { v.map.view_of() }
+
+/// Whether everything that was seen up to now was really in the file.
+pub fn View.is_whole(v: View) -> bool needs { std.os.Libc, bsed.posix.Calls } {
+    if !v.used.load(.Relaxed) { return false }
+    let yes = bsed.posix.Calls.mark(0) == FINE && match try { bsed.posix.look(v.raw)? } {
+        .Ok(st) => {
+            let time = std.sys.stat_mtime(st)
+            std.sys.stat_size(st) == v.size && time.sec == v.time.sec && time.nsec == v.time.nsec
+        }
+        .Err(_) => false
+    }
+    if !yes { v.used.store(false, .Relaxed) }
+    yes
+}
+
+pub fn View.close(move v: View) {
+    let View { map, raw: _, size: _, time: _, used: _ } = move v
+    let _ = try { map.close()? }
+}

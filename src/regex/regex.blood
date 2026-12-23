@@ -361,6 +361,11 @@ pub fn line_start(d: [u8], at: u64, delim: u8) -> u64 {
     }
 }
 
+/// Where the line around `at` ends, with its delimiter. The last one should have that as well, but the
+/// text can change while it's looked at, see [[bsed.view]].
+@inline
+pub fn line_end(d: [u8], at: u64, to: u64, delim: u8) -> u64 { std.num.min(std.bytes.find_byte(d, at, to, delim) + 1, to) }
+
 /// Finds the first match at `from` or later among the lines of `d[..to]`, each of which has an end.
 /// `from` can be inside a line, and then a match can be in the rest of it.
 pub fn Regex.next(mut r: Regex, d: [u8], from: u64, to: u64, mut c: bsed.hunt.Cursor, mut m: Span) -> bool needs { bsed.locale.C } requires from <= to && to <= d.len() {
@@ -474,7 +479,7 @@ priv fn Regex.next_head(mut r: Regex, d: [u8], from: u64, to: u64, mut c: bsed.h
     let at = from
     while at < to {
         if at > 0 && d[at - 1] != r.delim {
-            at = std.bytes.find_byte(d, at, to, r.delim) + 1
+            at = line_end(d, at, to, r.delim)
             continue
         }
         let end = bsed.auto.UNSURE
@@ -494,7 +499,7 @@ priv fn Regex.next_head(mut r: Regex, d: [u8], from: u64, to: u64, mut c: bsed.h
             let p = r.outer.next(d, at, to, mut c)
             if p == to { return false }
             at = p + 1
-        } else { at = std.bytes.find_byte(d, at, to, r.delim) + 1 }
+        } else { at = line_end(d, at, to, r.delim) }
     }
     false
 }

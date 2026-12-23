@@ -112,7 +112,7 @@ pub fn skip_lines(d: [u8], from: u64, to: u64, n: u64, delim: u8, mut count: u64
         let c = std.bytes.count_byte(d[at..end], delim)
         if count + c >= n {
             while count < n {
-                at = std.bytes.find_byte(d, at, to, delim) + 1
+                at = bsed.regex.line_end(d, at, to, delim)
                 count += 1
             }
             return at

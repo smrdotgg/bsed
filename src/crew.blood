@@ -3,15 +3,19 @@
 /// Where a script has ranges, what to do with a block depends on whether they go on from the block
 /// before. A thread takes that to be as it was at the end of the last block that is done. Often
 /// that's right, and if it turns out not to be, the block is done again.
+///
+/// The blocks are looked at right in the file, see [[bsed.view]]. If that can't be, or the file gets
+/// shorter while it's used, they are read.
 namespace bsed.crew
 
 /// How much a thread takes at once.
 const BLOCK: u64 = 1 << 18
 /// What it first reads beyond that to find the end of its last line.
 const MORE: u64 = 1 << 12
-/// Even two threads aren't worth it for less.
+/// Less isn't worth it.
 pub const LEAST: u64 = 4 * BLOCK
 const MOST_WORKERS: u64 = 16
+const EFAULT: i32 = 14
 
 /// The part of an open file to work on. It has whole lines only.
 pub struct Part { pub raw: i32, pub from: u64, pub to: u64 }
@@ -19,9 +23,15 @@ pub struct Part { pub raw: i32, pub from: u64, pub to: u64 }
 /// What went wrong, and whether that was with reading.
 pub struct Trouble { pub reading: bool, pub errno: std.os.Errno }
 
-/// A finished block: `text.d[from..to]`, and what became of it in `page` if that is `changed`. The
-/// ranges were taken to be like `before`, and ended up like `after`.
-priv struct Done { text: bsed.page.Page, from: u64, to: u64, page: bsed.page.Page, changed: bool, before: Vec<bsed.script.Range>, after: Vec<bsed.script.Range> }
+/// How far the work got, and how many lines that were if anyone wants to know.
+@derive(Copy)
+pub struct Reached { pub at: u64, pub lines: u64 }
+
+/// A finished block: `text.d[from..to]`, or the same of the file if it's `mapped`, and what became of
+/// it in `page` if that is `changed`. It ends at offset `end` of the file, and if it's `cut`, that's
+/// where the last whole line of the file ends by now. The ranges were taken to be like `before`, and
+/// ended up like `after`.
+priv struct Done { text: bsed.page.Page, mapped: bool, from: u64, to: u64, end: u64, cut: bool, lines: u64, page: bsed.page.Page, changed: bool, before: Vec<bsed.script.Range>, after: Vec<bsed.script.Range> }
 
 /// What the threads have in common.
 priv struct Common {
@@ -30,6 +40,7 @@ priv struct Common {
     /// Pages that wait for a block.
     free: Vec<bsed.page.Page>
     trouble: Option<Trouble>
+    reached: Reached
     /// The ranges after everything that has been written, and after the last block that is done.
     ranges: Vec<bsed.script.Range>
     guess: Vec<bsed.script.Range>
@@ -37,10 +48,11 @@ priv struct Common {
 }
 
 priv linear struct Crew {
+    view: bsed.view.View
     lane: bsed.lane.Lane
     common: std.sync.Mutex<Common>
     out: i32
-    lines: std.sync.Atomic<u64>
+    counts: bool
 }
 
 /// Everything that a thread needs for itself.
@@ -49,52 +61,42 @@ priv struct Worker {
     regexes: Vec<bsed.regex.Regex>
     ranges: Vec<bsed.script.Range>
     tools: bsed.flow.Tools
-    text: bsed.page.Page
     front: bsed.page.Page
     back: bsed.page.Page
 }
 
-/// How many threads to use for a part. One if it isn't worth it.
-pub fn size_for(p: Part) -> u64 needs { std.os.Libc } {
-    let n = p.to - p.from
-    if n < LEAST { return 1 }
-    std.num.min(std.num.min(std.os.cpu_count(), MOST_WORKERS), n / BLOCK / 2)
+/// How many threads to use for a part.
+priv fn size_for(p: Part) -> u64 needs { std.os.Libc } {
+    std.num.min(std.num.min(std.os.cpu_count(), MOST_WORKERS), (p.to - p.from) / BLOCK / 2)
 }
 
-/// Runs the stages on a part of a file and writes the result to `out`. Returns the number of lines
-/// if `counts` says so.
-pub fn run(p: Part, workers: u64, stages: Vec<bsed.flow.Stage>, regexes: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, tools: bsed.flow.Tools, out: i32, counts: bool) -> u64 needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C } fails { Trouble } {
+/// Runs the stages on a part of a file and writes the result to `out`. The lines are counted if
+/// `counts` says so. This only stops early if the file has got shorter.
+pub fn run(p: Part, stages: Vec<bsed.flow.Stage>, regexes: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, tools: bsed.flow.Tools, out: i32, counts: bool) -> Reached needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C, bsed.posix.Calls } fails { Trouble } {
+    let workers = size_for(p)
     let lane = bsed.lane.Lane.new((p.to - p.from + BLOCK - 1) / BLOCK, workers)
-    let common = Common { ready: Vec.from_fn(lane.slots) { _ => .None }, free: [], trouble: .None, ranges: ranges.clone(), guess: ranges.clone(), guessed: 0 }
-    let q = Crew { lane: move lane, common: std.sync.Mutex.new(move common), out, lines: std.sync.Atomic.new(0u64) }
+    let common = Common { ready: Vec.from_fn(lane.slots) { _ => .None }, free: [], trouble: .None, reached: Reached { at: p.from, lines: 0 }, ranges: ranges.clone(), guess: ranges.clone(), guessed: 0 }
+    let q = Crew { view: bsed.view.View.new(p.raw, p.to), lane: move lane, common: std.sync.Mutex.new(move common), out, counts }
     let _ = std.tasks.run_workers(workers) { _ =>
         let w = Worker {
             stages: stages.clone(), regexes: regexes.clone(), ranges: [], tools: tools.clone(),
-            text: bsed.page.Page.new(), front: bsed.page.Page.new(), back: bsed.page.Page.new(),
+            front: bsed.page.Page.sized(BLOCK + BLOCK / 4), back: bsed.page.Page.new(),
         }
-        q.work(p, mut w, counts)
+        q.work(p, mut w)
     }
-    let Crew { lane, common, out: _, lines } = move q
+    let Crew { view, lane, common, out: _, counts: _ } = move q
     lane.close()
+    view.close()
     let left = common.into_inner()
     if std.mem.take(mut left.trouble) is .Some(t) { return fail t }
     ranges = left.ranges.clone()
-    lines.load(.Relaxed)
+    left.reached
 }
 
 /// What one thread does.
-priv fn Crew.work(q: Crew, p: Part, mut w: Worker, counts: bool) needs { std.os.Libc, bsed.locale.C } {
+priv fn Crew.work(q: Crew, p: Part, mut w: Worker) needs { std.os.Libc, bsed.locale.C, bsed.posix.Calls } {
     while q.lane.claim() is .Some(i) {
-        let from: u64 = 0
-        let to: u64 = 0
-        if try { read_block(p, i, w.tools.delim, mut w.text, mut from, mut to)? } is .Err(e) { q.give_up(Trouble { reading: true, errno: e }) }
-        if counts { let _ = q.lines.fetch_add(std.bytes.count_byte(w.text.d.view_range(from, to), w.tools.delim), .Relaxed) }
-        let before = q.common.with { mut x => x.guess.clone() }
-        w.ranges = before.clone()
-        let changed = w.run(from, to)
-        let d = Done { text: q.spare(), from, to, page: q.spare(), changed, before: move before, after: w.ranges.clone() }
-        std.mem.swap(mut d.text, mut w.text)
-        std.mem.swap(mut d.page, mut w.front)
+        let d = q.make(p, i, q.common.with { mut x => x.guess.clone() }, mut w)
         let slot = q.lane.slot(i)
         let mine: Option<Done> = .Some(move d)
         q.common.with { mut x =>
@@ -104,44 +106,72 @@ priv fn Crew.work(q: Crew, p: Part, mut w: Worker, counts: bool) needs { std.os.
             }
             x.ready[slot] = mine.take()
         }
-        if q.lane.finish(i) { q.write_ready(i, mut w) }
+        if q.lane.finish(i) { q.write_ready(p, i, mut w) }
     }
 }
 
-/// Runs the stages on what it has read. If that changes anything, the result is in `front`.
-priv fn Worker.run(mut w: Worker, from: u64, to: u64) -> bool needs { bsed.locale.C } {
-    bsed.flow.run(mut w.stages, mut w.regexes, mut w.ranges, mut w.tools, w.text.d.view_of(), from, to, mut w.front, mut w.back)
+/// Runs the stages on block `i`.
+priv fn Crew.make(q: Crew, p: Part, i: u64, move before: Vec<bsed.script.Range>, mut w: Worker) -> Done needs { std.os.Libc, bsed.locale.C, bsed.posix.Calls } {
+    let mapped = q.view.is_whole()
+    let d = Done { text: if mapped { bsed.page.Page.new() } else { q.spare() }, mapped, from: 0, to: 0, end: 0, cut: false, lines: 0, page: q.spare(), changed: false, before: move before, after: [] }
+    loop {
+        if d.mapped { find_block(q.view.text(), p, i, w.tools.delim, mut d) } else if try { read_block(p, i, w.tools.delim, mut d)? } is .Err(e) { q.give_up(Trouble { reading: true, errno: e }) }
+        w.ranges = d.before.clone()
+        if q.counts { d.lines = std.bytes.count_byte(q.text_of(d), w.tools.delim) }
+        let text = q.text_of(d)
+        d.changed = bsed.flow.run(mut w.stages, mut w.regexes, mut w.ranges, mut w.tools, text, 0, text.len(), mut w.front, mut w.back)
+        if !d.mapped || q.view.is_whole() { break }
+        d.mapped = false
+    }
+    d.after = w.ranges.clone()
+    std.mem.swap(mut d.page, mut w.front)
+    d
+}
+
+/// The lines of a block as they were.
+priv fn Crew.text_of(q: Crew, d: Done) -> [u8] from { q, d } { if d.mapped { q.view.text()[d.from..d.to] } else { d.text.d.view_range(d.from, d.to) } }
+
+/// Finds block `i` in the file: the lines that start in its share of the part.
+priv fn find_block(d: [u8], p: Part, i: u64, delim: u8, mut b: Done) {
+    let from = p.from + i * BLOCK
+    let end = std.num.min(from + BLOCK, p.to)
+    // A line starts right there if the one before ends there.
+    b.from = if i > 0 { std.num.min(std.bytes.find_byte(d, from - 1, end, delim) + 1, end) } else { from }
+    b.to = if b.from == end { end } else { std.num.min(std.bytes.find_byte(d, end - 1, p.to, delim) + 1, p.to) }
+    b.end = b.to
 }
 
 /// Reads block `i`: the lines that start in its share of the part, but the first of them only for
 /// the first block. The others leave that to the block before, as they can't see where it starts.
-priv fn read_block(p: Part, i: u64, delim: u8, mut b: bsed.page.Page, mut from: u64, mut to: u64) needs { std.os.Libc } fails { std.os.Errno } {
-    from = 0
-    to = 0
+priv fn read_block(p: Part, i: u64, delim: u8, mut b: Done) needs { std.os.Libc } fails { std.os.Errno } {
     // One byte more in front tells whether a line starts right there.
     let start = p.from + i * BLOCK - (if i > 0 { 1 } else { 0 })
     let end = std.num.min(p.from + (i + 1) * BLOCK, p.to)
-    b.len = 0
-    extend(p, start, std.num.min(end + MORE, p.to), mut b)?
-    let own = std.num.min(end - start, b.len)
-    if i > 0 {
-        from = std.bytes.find_byte(b.d.view_of(), 0, own, delim) + 1
-        to = from
-        if from >= own { return }
-    }
-    let at = std.num.max(own, 1) - 1
-    loop {
-        let e = std.bytes.find_byte(b.d.view_of(), at, b.len, delim)
-        if e < b.len {
-            to = e + 1
-            return
+    let own = end - start
+    b.to = 0
+    b.text.len = 0
+    extend(p, start, std.num.min(end + MORE, p.to), mut b.text)?
+    while b.text.len >= own {
+        // The end of its last line, or of the one before its first if that is all there is.
+        let at = std.bytes.find_byte(b.text.d.view_of(), own - 1, b.text.len, delim)
+        if at < b.text.len {
+            b.to = at + 1
+            break
         }
-        let had = b.len
-        extend(p, start, std.num.min(start + 2 * had + MORE, p.to), mut b)?
-        // The file has become shorter.
-        if b.len == had { return }
-        at = had
+        let had = b.text.len
+        extend(p, start, std.num.min(start + 2 * had + MORE, p.to), mut b.text)?
+        if b.text.len == had { break }
     }
+    b.cut = b.to == 0
+    if b.cut {
+        b.to = match std.bytes.rfind_byte(b.text.view(), delim) {
+            .Some(at) => at + 1
+            .None => 0
+        }
+    }
+    b.from = if i > 0 { std.bytes.find_byte(b.text.d.view_of(), 0, own, delim) + 1 } else { 0 }
+    if b.from >= own || b.from > b.to { b.from = b.to }
+    b.end = start + b.to
 }
 
 /// Reads on up to offset `upto` of the file, where `b` starts at `start`.
@@ -155,7 +185,7 @@ priv fn extend(p: Part, start: u64, upto: u64, mut b: bsed.page.Page) needs { st
     }
 }
 
-priv fn Crew.spare(q: Crew) -> bsed.page.Page { q.common.with { mut x => x.free.pop() ?? bsed.page.Page.new() } }
+priv fn Crew.spare(q: Crew) -> bsed.page.Page { q.common.with { mut x => x.free.pop() ?? bsed.page.Page.sized(BLOCK + BLOCK / 4) } }
 
 /// Stops everyone.
 @cold
@@ -172,7 +202,7 @@ priv fn agree(a: Vec<bsed.script.Range>, b: Vec<bsed.script.Range>) -> bool {
 }
 
 /// Writes finished blocks from block `first` on until the next one isn't.
-priv fn Crew.write_ready(q: Crew, first: u64, mut w: Worker) needs { std.os.Libc, bsed.locale.C } {
+priv fn Crew.write_ready(q: Crew, p: Part, first: u64, mut w: Worker) needs { std.os.Libc, bsed.locale.C, bsed.posix.Calls } {
     let i = first
     loop {
         let slot = q.lane.slot(i)
@@ -182,25 +212,44 @@ priv fn Crew.write_ready(q: Crew, first: u64, mut w: Worker) needs { std.os.Libc
             x.ready[slot].take()
         }
         let .Some(d) = move taken else { return }
-        if !agree(d.before, now) {
-            std.mem.swap(mut d.text, mut w.text)
-            w.ranges = move now
-            d.changed = w.run(d.from, d.to)
-            d.after = w.ranges.clone()
-            std.mem.swap(mut d.text, mut w.text)
-            std.mem.swap(mut d.page, mut w.front)
-        }
-        let written = if d.changed { d.page.view() } else { d.text.d.view_range(d.from, d.to) }
-        if !written.is_empty() && !q.lane.is_stopped() && try { std.os.write_raw_all(q.out, written)? } is .Err(e) { q.give_up(Trouble { reading: false, errno: e }) }
+        if !agree(d.before, now) || (d.mapped && !d.changed && !q.view.is_whole()) { d = q.make(p, i, move now, mut w) }
+        let live = !q.lane.is_stopped()
+        if live && try { q.write(p, mut d)? } is .Err(e) { q.give_up(Trouble { reading: false, errno: e }) }
+        // Blocks after this one may still have been there.
+        if d.cut { q.lane.stop() }
         let mine: Option<Done> = .Some(move d)
         q.common.with { mut x =>
             if mine.take() is .Some(d) {
-                x.ranges = d.after
-                x.free.push(d.text)
+                if live {
+                    x.reached = Reached { at: std.num.max(x.reached.at, d.end), lines: x.reached.lines + d.lines }
+                    x.ranges = d.after
+                }
+                if !d.mapped { x.free.push(d.text) }
                 x.free.push(d.page)
             }
         }
         if !q.lane.pass(i) { return }
         i += 1
+    }
+}
+
+/// Writes what became of a block.
+priv fn Crew.write(q: Crew, p: Part, mut d: Done) needs { std.os.Libc } fails { std.os.Errno } {
+    let text = if d.changed { d.page.view() } else { q.text_of(d) }
+    let at: u64 = 0
+    while at < text.len() {
+        match try { std.os.Libc.write(q.out, text[at..])? } {
+            .Ok(n) => at += n.to_u64()
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                if e.code != EFAULT || d.changed || !d.mapped { return fail e }
+                // The file has just become shorter. What is left of these lines still counts.
+                let rest = bsed.page.Page.new()
+                extend(p, d.from + at, d.to, mut rest)?
+                d.end = d.from + at + rest.len
+                d.cut = d.end < d.to
+                return std.os.write_raw_all(q.out, rest.view())?
+            }
+        }
     }
 }

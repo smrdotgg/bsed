@@ -463,7 +463,7 @@ priv fn Machine.replan(mut m: Machine) {
 
 /// Runs the script on as many lines as possible at once, up to the next one that needs a cycle of
 /// its own.
-priv fn Machine.glide(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C } fails { bsed.fault.Fault } {
+priv fn Machine.glide(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
     while (m.input.raw >= 0 || m.input.at < m.input.end) && !m.input.is_past() {
         let n = m.input.line + 1
         if n < m.pause { return }
@@ -520,15 +520,13 @@ priv fn Machine.lull(mut m: Machine, end: u64) -> u64 needs { bsed.locale.C } {
 }
 
 /// Has several threads work on the rest of a large file, except for a last line that is different.
-priv fn Machine.share(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C } fails { bsed.fault.Fault } {
+priv fn Machine.share(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
     if m.main_open || m.streams[m.main].eager { return }
     let .Some((from, to)) = m.input.rest(m.plan.minds_last, bsed.crew.LEAST) else { return }
     let part = bsed.crew.Part { raw: m.input.raw, from, to }
-    let workers = bsed.crew.size_for(part)
-    if workers < 2 { return }
     if try { m.streams[m.main].flush()? } is .Err(b) { return fail b.fault() }
-    match try { bsed.crew.run(part, workers, m.plan.stages, m.s.regexes, mut m.ranges, m.tools, m.streams[m.main].raw, m.counts)? } {
-        .Ok(lines) => m.input.skip_to(to, lines)
+    match try { bsed.crew.run(part, m.plan.stages, m.s.regexes, mut m.ranges, m.tools, m.streams[m.main].raw, m.counts)? } {
+        .Ok(r) => m.input.skip_to(r.at, r.lines)
         .Err(t) => return fail if t.reading { m.unreadable(t.errno) } else { m.streams[m.main].broken(t.errno) }
     }
 }

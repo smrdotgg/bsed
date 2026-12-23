@@ -61,7 +61,8 @@ def ranges(r):
     script = [one() for _ in range(r.choice([0, 1, 1, 1, 2, 3]))]
     if not script or r.random() < .2:
         script.insert(0, r.choice(BEFORE))
-    return '\n'.join(script), name
+    # Lines there are far longer than a block, or have no end.
+    return '\n'.join(script), r.choice([name, name, 'long', 'open']) if name == 'prose' else name
 
 
 def steps(r, names):
@@ -96,6 +97,9 @@ def main():
             script, name = ranges(r) if r.random() < .5 else steps(r, names)
             args = r.choice([[], [], ['-n'], ['-s'], ['-z']]) + [script] + [name] * r.choice([1, 1, 2])
             seen = []
+            # bsed looks right at files that nobody has touched for a while, and reads others.
+            when = r.choice([1e9, time.time()])
+            os.utime(os.path.join(where, name), (when, when))
             try:
                 for sed, most in (o.gnu, 5), (os.path.abspath(o.bsed), 30):
                     done = subprocess.run(['sed'] + args, executable=sed, cwd=where, env=env, capture_output=True, timeout=most)

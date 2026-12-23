@@ -5,6 +5,7 @@ Package {
     src: "src"
     entry: "bsed.main"
     ffi: Ffi {
-        symbols: ["setlocale", "nl_langinfo", "strerror", "wctype", "iswctype", "towupper", "towlower", "btowc", "mbrtowc", "wcrtomb", "isatty", "fchmod", "fchown"]
+        symbols: ["setlocale", "nl_langinfo", "strerror", "wctype", "iswctype", "towupper", "towlower", "btowc", "mbrtowc", "wcrtomb", "isatty", "fchmod", "fchown",
+            "signal", "sigaction", "setlogmask", "time", "getpagesize", "mmap", "memcpy", "bsed_patch_page"]
     }
 }

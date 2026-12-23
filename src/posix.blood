@@ -5,6 +5,13 @@ pub shareable extern service Calls {
     fn isatty(fd: i32) -> i32 = "isatty";
     fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
     fn fchown(fd: i32, owner: u32, group: u32) -> i32 fails { std.os.Errno } = "fchown";
+    fn signal(which: i32, handler: std.ffi.CFn<fn(i32, u64, u64)>) -> u64 = "signal";
+    fn sigaction(which: i32, @ptr new: Option<[u32]>, @ptr mut old: [u32]) -> i32 = "sigaction";
+    /// The C library keeps this number for `syslog`, which nothing here uses.
+    fn mark(new: i32) -> i32 = "setlogmask";
+    /// In seconds. `out` can be zero.
+    fn time(out: u64) -> i64 = "time";
+    @c_symbol("bsed_patch_page") fn patch_page() -> std.ffi.CFn<fn(i32, u64, u64)>;
 }
 
 const F_SETPIPE_SZ: i32 = 1031

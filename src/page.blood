@@ -5,14 +5,22 @@ namespace bsed.page
 const STEP: u64 = 32
 
 /// The text is the first `len` bytes of `d`. What comes after can be anything.
-pub struct Page { pub d: std.bytes.Bytes, pub len: u64 }
+pub struct Page {
+    pub d: std.bytes.Bytes
+    pub len: u64
+    /// How large it gets when it's first used.
+    first: u64
+}
 
-pub fn Page.new() -> Page { Page { d: std.bytes.Bytes.new(), len: 0 } }
+pub fn Page.new() -> Page { Page.sized(0) }
+
+/// One that will probably hold about `n` bytes, if it's used at all.
+pub fn Page.sized(n: u64) -> Page { Page { d: std.bytes.Bytes.new(), len: 0, first: n } }
 
 pub fn Page.view(p: Page) -> [u8] { p.d.view_range(0, p.len) }
 
 @cold
-priv fn Page.grow(mut p: Page, more: u64) { p.d.resize(std.num.max(2 * p.d.len(), p.len + more + 4 * STEP), 0) }
+priv fn Page.grow(mut p: Page, more: u64) { p.d.resize(std.num.max(std.num.max(2 * p.d.len(), p.first), p.len + more + 4 * STEP), 0) }
 
 /// Makes room for `n` more bytes, and for [[bsed.input.PAD]] after them.
 @inline

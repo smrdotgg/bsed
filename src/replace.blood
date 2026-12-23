@@ -1,6 +1,11 @@
 /// Putting replacements together.
 namespace bsed.replace
 
+/// Whether a group that goes from `from` to `to` has anything in it. One that didn't take part has no
+/// start, or in text that has just changed, no end.
+@inline(always)
+pub fn is_there(from: u64, to: u64) -> bool { from < to && to != bsed.auto.NOWHERE }
+
 /// Adds what an edit puts in place of a match. `at` tells where groups are in `d`.
 pub fn push(e: bsed.script.Edit, d: [u8], at: Vec<u64>, l: bsed.locale.Locale, mut out: std.bytes.Bytes) needs { bsed.locale.C } {
     let keep: bsed.script.Turn = .Keep
@@ -9,7 +14,7 @@ pub fn push(e: bsed.script.Edit, d: [u8], at: Vec<u64>, l: bsed.locale.Locale, m
         if !p.text.is_empty() { push_turned(p.text.view_of(), keep, mut once, l, mut out) }
         if p.group is .Some(g) {
             let i = 2 * g.to_u64()
-            if i + 1 < at.len() && at[i] != bsed.auto.NOWHERE && at[i] < at[i + 1] { push_turned(d[at[i]..at[i + 1]], keep, mut once, l, mut out) }
+            if i + 1 < at.len() && is_there(at[i], at[i + 1]) { push_turned(d[at[i]..at[i + 1]], keep, mut once, l, mut out) }
         }
         if p.turn is .Some(t) {
             if t == .NextUpper || t == .NextLower { once = t } else {
