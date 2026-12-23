@@ -8,6 +8,8 @@ priv struct Order {
     next: u64
     /// Someone is busy with it.
     taken: bool
+    /// Permits to give back.
+    held: u64
 }
 
 pub linear struct Lane {
@@ -23,9 +25,9 @@ pub linear struct Lane {
 }
 
 pub fn Lane.new(blocks: u64, workers: u64) -> Lane {
-    let slots = 3 * workers
+    let slots = 4 * workers
     Lane {
-        order: std.sync.Mutex.new(Order { ready: Vec.filled(slots, false), next: 0, taken: false }),
+        order: std.sync.Mutex.new(Order { ready: Vec.filled(slots, false), next: 0, taken: false, held: 0 }),
         blocks, slots, claimed: std.sync.Atomic.new(0u64), stopped: std.sync.Atomic.new(false), permits: std.sync.Semaphore.new(slots),
     }
 }
@@ -58,16 +60,21 @@ pub fn Lane.finish(l: Lane, i: u64) -> bool {
     }
 }
 
-/// Moves on to the block after `i`. False if that isn't done yet.
+/// Moves on to the block after `i`. False if that isn't done yet. If blocks are done faster than they
+/// can be dealt with, the others wait. As waking them takes time, that's done when there is some work
+/// for each.
 pub fn Lane.pass(l: Lane, i: u64) -> bool {
+    let free: u64 = 0
     let more = l.order.with { mut x =>
         let n = x.ready.len()
         x.ready[i % n] = false
         x.next = i + 1
         x.taken = x.ready[x.next % n]
+        x.held += 1
+        if !x.taken || 2 * x.held >= n { free = std.mem.replace(mut x.held, 0) }
         x.taken
     }
-    l.permits.release(1)
+    if free > 0 { l.permits.release(free) }
     more
 }
 
