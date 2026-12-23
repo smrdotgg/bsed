@@ -1,0 +1,319 @@
+/// Working out which stages do the same as a script, for as many lines as possible.
+namespace bsed.plan
+
+const FOREVER: u64 = std.u64.MAX
+
+/// What a script does to the lines up to `until`.
+pub struct Plan {
+    /// False if they have to be taken one at a time.
+    pub good: bool
+    pub stages: Vec<bsed.flow.Stage>
+    pub until: u64
+    /// The last line of all is different.
+    pub minds_last: bool
+    /// Nothing carries over from one line to the next.
+    pub is_free: bool
+}
+
+pub fn Plan.none() -> Plan { Plan { good: false, stages: [], until: 0, minds_last: false, is_free: false } }
+
+/// Whether a script has any use for numbers of lines.
+pub fn counts(s: bsed.script.Script) -> bool {
+    for c in s.commands {
+        let plain = match c.from { .Always | .Last | .Match { which: _ } => true, _ => false }
+        let simple = match c.to { .Nowhere | .Last | .Match { which: _ } => true, _ => false }
+        if !plain || !simple || c.name == '=' { return true }
+    }
+    false
+}
+
+/// Whether it's always clear which pattern an empty one stands for, whatever the lines before were.
+pub fn is_clear(s: bsed.script.Script) -> bool {
+    let last = bsed.script.AGAIN
+    for i in 0..s.commands.len() {
+        let c = s.commands[i]
+        // Jumps lead here.
+        if c.name == ':' || c.name == '}' { last = bsed.script.AGAIN }
+        let certain = c.from is .Always
+        if c.from is .Match { which } {
+            if which == bsed.script.AGAIN && last == bsed.script.AGAIN { return false }
+            if which != bsed.script.AGAIN { last = which }
+        }
+        if c.to is .Match { which } {
+            if which == bsed.script.AGAIN { return false }
+            if c.from is .Match { which: _ } { last = bsed.script.AGAIN }
+        }
+        if c.name == 's' {
+            let r = s.edits[c.which].regex
+            if r == bsed.script.AGAIN && last == bsed.script.AGAIN { return false }
+            if r != bsed.script.AGAIN && r != last { last = if certain { r } else { bsed.script.AGAIN } }
+        }
+    }
+    true
+}
+
+priv struct Planner {
+    line: u64
+    until: u64
+    quiet: bool
+    minds_last: bool
+    is_free: bool
+    /// Stages after this one couldn't tell lines apart.
+    broken: bool
+    /// The pattern used last, if that is clear.
+    last: u32
+    /// The only command that prints.
+    printer: u64
+    /// Nothing is ever held.
+    holds_nothing: bool
+}
+
+/// Finds out what to do from line `line` on.
+pub fn make(s: bsed.script.Script, ranges: Vec<bsed.script.Range>, quiet: bool, delim: u8, line: u64) -> Plan {
+    let p = Planner { line, until: FOREVER, quiet, minds_last: false, is_free: true, broken: false, last: bsed.script.AGAIN, printer: FOREVER, holds_nothing: true }
+    let printers: u64 = 0
+    for i in 0..s.commands.len() {
+        let c = s.commands[i]
+        if c.name == 'h' || c.name == 'H' || c.name == 'x' { p.holds_nothing = false }
+        if quiet && (c.name == 'p' || c.name == 'P' || (c.name == 's' && s.edits[c.which].print != .No)) && p.sees(s, ranges, i) != .No {
+            printers += 1
+            p.printer = i
+        }
+    }
+    let stages: Vec<bsed.flow.Stage> = []
+    let good = printers < 2
+    if good {
+        match p.visit(s, ranges, delim, 0, s.commands.len(), mut stages) {
+            // Whatever would print is out of reach.
+            .Some(over) => if quiet && !over { stages.push(bsed.flow.Stage.new(.Cut)) }
+            .None => good = false
+        }
+    }
+    Plan { good, stages: if good { move stages } else { [] }, until: p.until, minds_last: p.minds_last, is_free: p.is_free }
+}
+
+/// Whether nothing from command `from` on can be noticed, once everything has been printed.
+priv fn Planner.is_over(mut p: Planner, s: bsed.script.Script, ranges: Vec<bsed.script.Range>, from: u64) -> bool {
+    for i in from..s.commands.len() {
+        let c = s.commands[i]
+        let quiet = match c.name {
+            's' => !s.edits[c.which].run && s.edits[c.which].output.is_none()
+            'b' | 't' | 'T' => c.target > i
+            'y' | 'd' | 'g' | 'G' | 'z' | '{' | '}' | ':' => true
+            _ => false
+        }
+        if !quiet && p.sees(s, ranges, i) != .No { return false }
+    }
+    true
+}
+
+/// What the address of a command says about the lines from here to `until`.
+@derive(Copy, Eq)
+priv enum Truth { Yes, No, Ask, Unclear }
+
+/// The answer is `t` up to line `until`.
+priv fn Planner.till(mut p: Planner, until: u64, t: Truth) -> Truth {
+    p.until = std.num.min(p.until, until)
+    t
+}
+
+priv fn Planner.sees(mut p: Planner, s: bsed.script.Script, ranges: Vec<bsed.script.Range>, i: u64) -> Truth {
+    let c = s.commands[i]
+    let t = p.look(c, ranges[i])
+    if !c.negated { return t }
+    match t {
+        .Yes => .No
+        .No => .Yes
+        _ => t
+    }
+}
+
+priv fn Planner.look(mut p: Planner, c: bsed.script.Command, r: bsed.script.Range) -> Truth {
+    let n = p.line
+    if c.to is .Last || c.from is .Last { p.minds_last = true }
+    match c.from {
+        .Always => return .Yes
+        .Last => return .No
+        .Step { first, by } => {
+            if n < first { return p.till(first - 1, .No) }
+            return if by == 1 { .Yes } else { .Unclear }
+        }
+        .Match { which: _ } => {
+            match c.to {
+                .Nowhere | .Last | .Match { which: _ } => return .Ask
+                // From there on, it's only ever the line that matches.
+                .Line { n: x } => return if n > x && r.phase == .Idle { .Ask } else { p.till(x, .Unclear) }
+                _ => return .Unclear
+            }
+        }
+        .Line { n: x } => {
+            if c.to is .Nowhere { return if n < x { p.till(x - 1, .No) } else if n == x { p.till(x, .Yes) } else { .No } }
+            if r.phase == .Closed { return .No }
+            if n < x { return p.till(x - 1, .No) }
+            match c.to {
+                .Line { n: y } => return if n > std.num.max(x, y) { .No } else { p.till(std.num.max(x, y), .Yes) }
+                .Last => return .Yes
+                .Match { which: _ } => return if r.phase == .Active { .Ask } else { p.till(n, .Unclear) }
+                .Step { first: _, by: _ } => return .Unclear
+                _ => return if r.phase == .Active && n < r.end { p.till(r.end - 1, .Yes) } else { p.till(n, .Unclear) }
+            }
+        }
+    }
+}
+
+/// The pattern that a command names, if that is clear.
+priv fn Planner.resolve(p: Planner, which: u32) -> Option<u32> {
+    let r = if which == bsed.script.AGAIN { p.last } else { which }
+    if r == bsed.script.AGAIN { .None } else { .Some(r) }
+}
+
+/// Makes a stage do its part only for the lines that command `i` is for.
+priv fn Planner.guard(mut p: Planner, s: bsed.script.Script, i: u64, mut g: bsed.flow.Stage) -> Option<()> {
+    let c = s.commands[i]
+    g.negated = c.negated
+    g.command = i
+    if c.from is .Match { which } {
+        g.guard = p.resolve(which)?
+        if !s.regexes[g.guard.to_u64()].is_local() { return .None }
+        p.last = g.guard
+    } else { g.guard = bsed.flow.NONE }
+    match c.to {
+        .Nowhere | .Line { n: _ } => {}
+        _ => {
+            g.is_range = true
+            p.is_free = false
+            p.last = bsed.script.AGAIN
+            if c.to is .Match { which } {
+                g.until = p.resolve(which)?
+                if !s.regexes[g.until.to_u64()].is_local() { return .None }
+            }
+        }
+    }
+    .Some(())
+}
+
+/// Adds stages for the commands from `from` to `to`. True if none after them matter. None if it
+/// can't be done.
+priv fn Planner.visit(mut p: Planner, s: bsed.script.Script, ranges: Vec<bsed.script.Range>, delim: u8, from: u64, to: u64, mut out: Vec<bsed.flow.Stage>) -> Option<bool> {
+    let i = from
+    while i < to {
+        let c = s.commands[i]
+        let truth = p.sees(s, ranges, i)
+        if truth == .Unclear { return .None }
+        if truth == .No {
+            i = if c.name == '{' { c.target } else { i + 1 }
+            continue
+        }
+        let g = bsed.flow.Stage.new(.Block)
+        if truth == .Ask {
+            if p.broken { return .None }
+            p.guard(s, i, mut g)?
+        }
+        let guard = g.guard
+        // Whether the one command that prints is this one, or in this block.
+        let prints = p.quiet && p.printer == i
+        match c.name {
+            '{' => {
+                if c.target > to { return .None }
+                if truth == .Yes {
+                    i += 1
+                    continue
+                }
+                if p.quiet && p.printer > i && p.printer < c.target {
+                    g.act = .Keep
+                    out.push(move g)
+                    i += 1
+                    continue
+                }
+                let _ = p.visit(s, ranges, delim, i + 1, c.target, mut g.inner)?
+                if p.last != guard || g.is_range { p.last = bsed.script.AGAIN }
+                if !g.inner.is_empty() { out.push(move g) }
+                i = c.target
+                continue
+            }
+            '}' | ':' => {}
+            'b' => {
+                if c.target <= i || c.target > to { return .None }
+                if truth == .Yes {
+                    i = c.target
+                    continue
+                }
+                if p.quiet && p.printer > i && p.printer < c.target {
+                    g.act = .Cut
+                    out.push(move g)
+                    i += 1
+                    continue
+                }
+                g.negated = !g.negated
+                let _ = p.visit(s, ranges, delim, i + 1, c.target, mut g.inner)?
+                if p.last != guard || g.is_range { p.last = bsed.script.AGAIN }
+                if !g.inner.is_empty() { out.push(move g) }
+                i = c.target
+                continue
+            }
+            's' => {
+                let e = s.edits[c.which]
+                if e.run || e.output.is_some() || p.broken { return .None }
+                let r = p.resolve(e.regex)?
+                if e.groups > s.regexes[r.to_u64()].groups || !s.regexes[r.to_u64()].is_local() { return .None }
+                g.act = .Edit
+                g.which = c.which
+                g.regex = r
+                // Looking for the same thing twice is no use.
+                if g.guard == r && !g.negated && !g.is_range { g.guard = bsed.flow.ALL }
+                if e.print != .No { g.show = if p.quiet { .Changed } else { .Double } }
+                if r != guard || g.is_range { p.last = if truth == .Yes { r } else { bsed.script.AGAIN } }
+                for q in e.parts { if bsed.bulk.has(q.text.view_of(), delim) { p.broken = true } }
+                if e.print != .No && !p.quiet { p.broken = true }
+                out.push(move g)
+                if prints { return if p.is_over(s, ranges, i + 1) { .Some(true) } else { .None } }
+            }
+            'y' => {
+                if p.broken { return .None }
+                g.act = .Map
+                g.which = c.which
+                let m = s.maps[c.which]
+                for b in 0..256u64 { if m.bytes[b] == delim && b != delim { p.broken = true } }
+                for (_, new) in m.wide { if bsed.bulk.has(new.view_of(), delim) { return .None } }
+                out.push(move g)
+            }
+            'd' => {
+                if p.broken { return .None }
+                g.act = .Cut
+                out.push(move g)
+                if truth == .Yes { return .Some(true) }
+            }
+            'p' | 'P' => {
+                if p.quiet {
+                    if !prints { return .None }
+                    if truth == .Ask {
+                        g.act = .Keep
+                        out.push(move g)
+                    }
+                    if (c.name == 'P' && p.broken) || !p.is_over(s, ranges, i + 1) { return .None }
+                    return .Some(true)
+                }
+                if p.broken { return .None }
+                p.broken = true
+                g.act = .Twice
+                out.push(move g)
+            }
+            'G' => {
+                if p.broken || !p.holds_nothing { return .None }
+                p.broken = true
+                g.act = .Blank
+                out.push(move g)
+            }
+            'a' | 'i' | 'c' => {
+                if p.broken || p.quiet || c.text.is_empty() || (c.name == 'c' && !(c.to is .Nowhere)) { return .None }
+                p.broken = true
+                g.command = i
+                g.act = if c.name == 'a' { .After } else if c.name == 'i' { .Before } else { .Instead }
+                out.push(move g)
+            }
+            _ => return .None
+        }
+        i += 1
+    }
+    .Some(false)
+}

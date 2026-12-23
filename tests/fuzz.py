@@ -292,6 +292,9 @@ class Maker:
         else:
             args += ['in1', '-', 'nope']
             stdin = self.text()
+        # Some that don't fit into one buffer.
+        if stdin.endswith(b'\n') and self.chance(0.03):
+            stdin *= r.choice([100, 3000, 30000]) // len(stdin) * 20 + 1
         locale = 'C.UTF-8' if self.utf8 and self.chance(0.9) else r.choice(LOCALES)
         return args, stdin, files, locale
 
@@ -381,7 +384,11 @@ def work(job):
             if a == 'endless':
                 continue
             b = run(ours, *case, where)
-            if a != b and is_known(case, a, b):
+            # With -u it takes lines one at a time, and otherwise many at once where it can.
+            c = run(ours, ['-u'] + case[0], *case[1:], where)
+            if b != c and 'endless' not in (b, c):
+                bad.append(f'[{kind}/{seed}/{done - 1}] with and without -u: ' + shown(case, c, b))
+            elif a != b and is_known(case, a, b):
                 known += 1
             elif a != b:
                 bad.append(f'[{kind}/{seed}/{done - 1}] ' + shown(case, a, b))

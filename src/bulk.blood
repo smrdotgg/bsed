@@ -1,0 +1,86 @@
+/// Loops over many bytes at once.
+namespace bsed.bulk
+
+const STRIDE: u64 = 32
+
+/// What `y` puts in place of each byte, by rows of 16.
+pub struct Table {
+    bytes: [u8; 256]
+    /// Rows that have changes, and what they change into.
+    count: u64
+    rows: [u8; 16]
+    into: [simd<u8, 32>; 16]
+}
+
+pub fn Table.new(bytes: [u8; 256]) -> Table {
+    let zero = std.simd.u8x32.splat(0)
+    let t = Table { bytes, count: 0, rows: [0; 16], into: [zero; 16] }
+    for h in 0..16u64 {
+        let row: [u8; 16] = [0; 16]
+        let changes = false
+        for i in 0..16u64 {
+            row[i] = bytes[16 * h + i]
+            if row[i].to_u64() != 16 * h + i { changes = true }
+        }
+        if !changes { continue }
+        t.rows[t.count] = h.to_u8()
+        t.into[t.count] = std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(row))
+        t.count += 1
+    }
+    t
+}
+
+/// Whether some other byte becomes `b`.
+pub fn Table.makes(t: Table, b: u8) -> bool {
+    for i in 0..256u64 { if t.bytes[i] == b && i != b.to_u64() { return true } }
+    false
+}
+
+/// Adds `d[from..to]` with every byte replaced.
+@overflow(wrap)
+pub fn Table.apply(t: Table, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) requires from <= to && to <= d.len() {
+    let n = to - from
+    out.reserve(n)
+    let base = out.len
+    let o = out.d.slice_mut(base, base + n)
+    let i: u64 = 0
+    let low = std.simd.u8x32.splat(15)
+    let four = std.simd.u8x32.splat(4)
+    while i + STRIDE <= n {
+        let v = std.simd.u8x32.load_slice(d, from + i)
+        let high = v >> four
+        let index = v & low
+        let r = v
+        for k in 0..t.count { r = std.simd.u8x32.select(high == std.simd.u8x32.splat(t.rows[k]), std.simd.u8x32.swizzle(t.into[k], index), r) }
+        std.simd.u8x32.store_slice(r, mut o, i)
+        i += STRIDE
+    }
+    while i < n {
+        o[i] = t.bytes[d[from + i].to_u64()]
+        i += 1
+    }
+    out.len = base + n
+}
+
+@inline
+pub fn has(d: [u8], b: u8) -> bool { std.bytes.find_byte(d, 0, d.len(), b) < d.len() }
+
+/// Goes past `n` lines from `from` on, or as many as there are. Every line has an end.
+pub fn skip_lines(d: [u8], from: u64, to: u64, n: u64, delim: u8, mut count: u64) -> u64 requires from <= to && to <= d.len() {
+    let at = from
+    count = 0
+    while at < to && count < n {
+        let end = std.num.min(at + 4096, to)
+        let c = std.bytes.count_byte(d[at..end], delim)
+        if count + c >= n {
+            while count < n {
+                at = std.bytes.find_byte(d, at, to, delim) + 1
+                count += 1
+            }
+            return at
+        }
+        count += c
+        at = end
+    }
+    at
+}

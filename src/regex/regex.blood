@@ -137,6 +137,11 @@ priv fn Regex.choose(r: Regex) -> Way {
 /// Another for a different thread to use.
 pub fn Regex.fork(r: Regex) -> Regex { r.clone() }
 
+/// Whether [[Regex.next]] is good at it. Matches with an end of line in them are none of its business.
+pub fn Regex.is_local(r: Regex) -> bool {
+    !(r.literal is .Some(x) && bsed.bulk.has(x.text.view_of(), r.delim)) && !(r.need is .Some(y) && bsed.bulk.has(y.text.view_of(), r.delim))
+}
+
 /// Forgets what is known about the text that was searched last.
 @inline(always)
 pub fn Regex.forget(mut r: Regex) { r.marked = NO_SPAN }
@@ -274,6 +279,14 @@ pub fn Regex.next(mut r: Regex, d: [u8], from: u64, to: u64, mut c: bsed.hunt.Cu
     }
 }
 
+/// Whether what is before `at` could be the end of a letter, which its last byte doesn't tell.
+@inline
+priv fn Regex.is_puzzled(r: Regex, d: [u8], at: u64) -> bool { r.wordy && at > 0 && d[at - 1] >= 0x80 && r.l.encoding == .Utf8 }
+
+/// What `a` takes to be before `at`.
+@inline(always)
+priv fn Regex.before(r: Regex, a: bsed.auto.Auto, d: [u8], at: u64) -> bsed.nfa.Side { if at == 0 { .Edge } else { r.n.outside(a.side_of(d[at - 1])) } }
+
 /// Looks for a line that might have a match, then in that line.
 priv fn Regex.next_line(mut r: Regex, d: [u8], from: u64, to: u64, mut c: bsed.hunt.Cursor, mut m: Span) -> bool needs { bsed.locale.C } {
     let at = from
@@ -285,7 +298,7 @@ priv fn Regex.next_line(mut r: Regex, d: [u8], from: u64, to: u64, mut c: bsed.h
             if p == to { return false }
         } else if r.way == .Scan {
             if !r.scan.ready { r.scan.prepare(r.n, r.l, r.wordy, false, true, edge_of(r.delim)) }
-            p = r.scan.first_end(r.n, d, at, to, if at == 0 { .Edge } else { r.n.outside(r.scan.side_of(d[at - 1])) })
+            if !r.is_puzzled(d, at) { p = r.scan.first_end(r.n, d, at, to, r.before(r.scan, d, at)) }
             if p == bsed.auto.NOWHERE { return false }
         }
         let lo = if p > 0 && d[p - 1] == r.delim { p } else { line_start(d, p, r.delim) }
@@ -303,18 +316,18 @@ priv fn Regex.next_sieved(mut r: Regex, d: [u8], from: u64, to: u64, mut c: bsed
         let .Some(s) = r.sieve else { return false }
         let p = s.next(d, at, to, mut c)
         if p == to { return false }
-        let end = r.line.longest(r.n, d, p, to, if p == 0 { .Edge } else { r.n.outside(r.line.side_of(d[p - 1])) })
+        let end = if r.is_puzzled(d, p) { bsed.auto.UNSURE } else { r.line.longest(r.n, d, p, to, r.before(r.line, d, p)) }
         if end < bsed.auto.UNSURE {
             m = Span { from: p, to: end }
             return true
         }
-        let spent = r.line.reach - p + 8
-        let gained = 2 * (p - at)
-        r.waste = if r.waste + spent > gained { r.waste + spent - gained } else { 0 }
-        at = p + 1
-        if end == bsed.auto.NOWHERE && r.waste < 4096 { continue }
-        // This isn't working out. Take the line as a whole, and if it's no exception, all lines.
         if end == bsed.auto.NOWHERE {
+            let spent = r.line.reach - p + 8
+            let gained = 2 * (p - at)
+            r.waste = if r.waste + spent > gained { r.waste + spent - gained } else { 0 }
+            at = p + 1
+            if r.waste < 4096 { continue }
+            // This isn't working out. Take the line as a whole, and if it's no exception, all lines.
             r.waste = 0
             r.way = if r.need.is_some() { .Need } else { .Scan }
             c = bsed.hunt.FRESH
@@ -373,7 +386,7 @@ priv fn Regex.next_tail(mut r: Regex, d: [u8], from: u64, to: u64, mut c: bsed.h
             .None => std.bytes.find_byte(d, at, to, r.delim)
         }
         let lo = line_start(d, hi, r.delim)
-        let start = r.tail.earliest(r.n, d, lo, hi, std.num.max(lo, at))
+        let start = if at > lo && r.is_puzzled(d, at) { bsed.auto.UNSURE } else { r.tail.earliest(r.n, d, lo, hi, std.num.max(lo, at)) }
         if start < bsed.auto.UNSURE {
             m = Span { from: start, to: hi }
             return true

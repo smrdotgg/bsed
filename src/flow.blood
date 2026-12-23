@@ -1,0 +1,423 @@
+/// Running commands on many lines at once.
+///
+/// Where every command of a script minds one line at a time, it doesn't matter whether each line
+/// goes through all commands before the next one does, or all lines through each command. The
+/// latter is much faster: a command that has nothing to do passes over everything in one go.
+namespace bsed.flow
+
+/// Instead of the number of a pattern: every line, or none.
+pub const ALL: u32 = std.u32.MAX - 1
+pub const NONE: u32 = std.u32.MAX - 2
+
+const NOWHERE: u64 = std.u64.MAX
+
+@derive(Copy, Eq)
+pub enum Act {
+    /// Replaces matches.
+    Edit
+    /// Replaces bytes.
+    Map
+    /// Removes lines.
+    Cut
+    /// Removes all others.
+    Keep
+    /// Puts a line there twice.
+    Twice
+    /// Adds an empty line.
+    Blank
+    /// Adds a text before, after or instead of a line.
+    Before
+    After
+    Instead
+    /// Does what is in `inner`.
+    Block
+}
+
+/// Which lines come out of an edit.
+@derive(Copy, Eq)
+pub enum Show {
+    All
+    /// Only those that it changed.
+    Changed
+    /// Those that it changed twice.
+    Double
+}
+
+/// A command for the lines that `guard` matches, or for the others if it's `negated`.
+pub struct Stage {
+    pub act: Act
+    pub guard: u32
+    pub negated: bool
+    /// The lines go from one that `guard` matches to one that `until` does. Command `command` knows
+    /// whether they have begun.
+    pub is_range: bool
+    pub until: u32
+    pub command: u64
+    /// Which edit or map it is.
+    pub which: u64
+    pub regex: u32
+    pub show: Show
+    pub inner: Vec<Stage>
+    pub front: bsed.page.Page
+    pub back: bsed.page.Page
+}
+
+pub fn Stage.new(act: Act) -> Stage {
+    Stage {
+        act, guard: ALL, negated: false, is_range: false, until: NONE, command: 0, which: 0, regex: NONE, show: .All,
+        inner: [], front: bsed.page.Page.new(), back: bsed.page.Page.new(),
+    }
+}
+
+/// A piece of a replacement: `len` bytes of text, then a group unless it's `NONE`.
+@derive(Copy)
+priv struct Piece { from: u64, len: u64, group: u32 }
+
+/// A replacement, ready to be put in many times.
+pub struct Filling {
+    /// Followed by room for reading past it.
+    text: std.bytes.Bytes
+    len: u64
+    pieces: Vec<Piece>
+    /// It's always the same.
+    constant: bool
+    /// It has groups other than the whole match.
+    has_groups: bool
+    /// It changes case.
+    turns: bool
+    every: bool
+    number: u64
+}
+
+/// What the stages of a script use, apart from its patterns.
+pub struct Tools {
+    pub edits: Vec<bsed.script.Edit>
+    pub fillings: Vec<Filling>
+    pub tables: Vec<bsed.bulk.Table>
+    pub maps: Vec<bsed.script.Mapping>
+    /// The text of each command that has one, as it's printed.
+    pub texts: Vec<std.bytes.Bytes>
+    pub l: bsed.locale.Locale
+    pub delim: u8
+    groups: Vec<u64>
+    spare: std.bytes.Bytes
+    /// A range is over for good.
+    pub settled: bool
+}
+
+pub fn Tools.new(s: bsed.script.Script, l: bsed.locale.Locale, delim: u8) -> Tools {
+    let t = Tools { edits: s.edits.clone(), fillings: [], tables: [], maps: s.maps.clone(), texts: [], l, delim, groups: [], spare: std.bytes.Bytes.new(), settled: false }
+    for e in s.edits { t.fillings.push(filling_of(e)) }
+    for m in s.maps {
+        // No line has its own end in it.
+        let bytes = m.bytes
+        bytes[delim.to_u64()] = delim
+        t.tables.push(bsed.bulk.Table.new(bytes))
+    }
+    for c in s.commands { t.texts.push(c.text.clone()) }
+    t
+}
+
+priv fn filling_of(e: bsed.script.Edit) -> Filling {
+    let f = Filling { text: std.bytes.Bytes.new(), len: 0, pieces: [], constant: true, has_groups: e.groups > 0, turns: false, every: e.every, number: e.number }
+    for p in e.parts {
+        f.pieces.push(Piece { from: f.text.len(), len: p.text.len(), group: p.group ?? NONE })
+        f.text.push_bytes(p.text.view_of())
+        if p.group.is_some() { f.constant = false }
+        if p.turn.is_some() {
+            f.constant = false
+            f.turns = true
+        }
+    }
+    f.len = f.text.len()
+    f.text.resize(f.len + bsed.input.PAD, 0)
+    f
+}
+
+/// Finds the lines a stage is for.
+priv struct Picker {
+    c: bsed.hunt.Cursor
+    ends: bsed.hunt.Cursor
+    at: u64
+    to: u64
+    /// The next lines that the guard matches, if they are known.
+    hit: bsed.regex.Span
+    waiting: bool
+}
+
+priv fn Picker.new(from: u64, to: u64) -> Picker {
+    Picker { c: bsed.hunt.FRESH, ends: bsed.hunt.FRESH, at: from, to, hit: bsed.regex.Span { from: to, to }, waiting: false }
+}
+
+/// Finds the next line at `at` or later that pattern `which` matches, with its end.
+@inline
+priv fn find_line(mut rx: Vec<bsed.regex.Regex>, which: u32, d: [u8], at: u64, to: u64, delim: u8, mut c: bsed.hunt.Cursor, mut line: bsed.regex.Span) -> bool needs { bsed.locale.C } {
+    let m = line
+    if at >= to || !rx[which.to_u64()].next(d, at, to, mut c, mut m) { return false }
+    let from = if m.from <= at { at } else { std.num.max(at, bsed.regex.line_start(d, m.from, delim)) }
+    line = bsed.regex.Span { from, to: std.bytes.find_byte(d, m.to, to, delim) + 1 }
+    true
+}
+
+/// The next lines that the guard matches. False if there are no more.
+priv fn Picker.next_hit(mut p: Picker, s: Stage, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, mut t: Tools, d: [u8]) -> bool needs { bsed.locale.C } {
+    if !s.is_range { return find_line(mut rx, s.guard, d, p.at, p.to, t.delim, mut p.c, mut p.hit) }
+    let from = p.at
+    let at = p.at
+    if ranges[s.command].phase != .Active {
+        if s.guard == NONE || !find_line(mut rx, s.guard, d, p.at, p.to, t.delim, mut p.c, mut p.hit) { return false }
+        ranges[s.command].phase = .Active
+        from = p.hit.from
+        at = p.hit.to
+    } else if at >= p.to { return false }
+    let last = p.hit
+    if s.until != NONE && find_line(mut rx, s.until, d, at, p.to, t.delim, mut p.ends, mut last) {
+        if s.guard == NONE {
+            ranges[s.command].phase = .Closed
+            t.settled = true
+        } else { ranges[s.command].phase = .Idle }
+        p.hit = bsed.regex.Span { from, to: last.to }
+    } else { p.hit = bsed.regex.Span { from, to: p.to } }
+    true
+}
+
+/// The next lines that the stage is for.
+priv fn Picker.next(mut p: Picker, s: Stage, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, mut t: Tools, d: [u8], mut run: bsed.regex.Span) -> bool needs { bsed.locale.C } {
+    if s.guard == ALL {
+        if p.at >= p.to { return false }
+        run = bsed.regex.Span { from: p.at, to: p.to }
+        p.at = p.to
+        return true
+    }
+    if !s.negated {
+        if p.at >= p.to || !p.next_hit(s, mut rx, mut ranges, mut t, d) { return false }
+        run = p.hit
+        p.at = p.hit.to
+        return true
+    }
+    while p.at < p.to {
+        if !p.next_hit(s, mut rx, mut ranges, mut t, d) { p.hit = bsed.regex.Span { from: p.to, to: p.to } }
+        run = bsed.regex.Span { from: p.at, to: p.hit.from }
+        p.at = p.hit.to
+        if run.from < run.to { return true }
+    }
+    false
+}
+
+/// Runs the stages on the lines `d[from..to]`. If that changes anything, the result is in `front`.
+pub fn run(mut stages: Vec<Stage>, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, mut t: Tools, d: [u8], from: u64, to: u64, mut front: bsed.page.Page, mut back: bsed.page.Page) -> bool needs { bsed.locale.C } {
+    let changed = false
+    for i in 0..stages.len() {
+        back.len = 0
+        let did = if changed {
+            stages[i].work(mut rx, mut ranges, mut t, front.d.view_of(), 0, front.len, mut back)
+        } else { stages[i].work(mut rx, mut ranges, mut t, d, from, to, mut back) }
+        if did {
+            std.mem.swap(mut front, mut back)
+            changed = true
+            if front.len == 0 { break }
+        }
+    }
+    changed
+}
+
+/// Does its part on the lines `d[from..to]`. False if they stay as they are.
+priv fn Stage.work(mut s: Stage, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, mut t: Tools, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) -> bool needs { bsed.locale.C } {
+    let p = Picker.new(from, to)
+    let r = bsed.regex.Span { from, to }
+    // Everything before is in `out` in its new form.
+    let copied = from
+    let changed = s.act == .Keep || s.show == .Changed
+    while p.next(s, mut rx, mut ranges, mut t, d, mut r) {
+        match s.act {
+            .Edit => if edit(mut rx[s.regex.to_u64()], mut t, s.which, s.show, d, r.from, r.to, mut copied, mut out) { changed = true }
+            .Map => {
+                out.push(d, copied, r.from)
+                if t.maps[s.which].wide.is_empty() { t.tables[s.which].apply(d, r.from, r.to, mut out) } else { translate(t.maps[s.which], t.l, d, r.from, r.to, mut t.spare, mut out) }
+                copied = r.to
+                changed = true
+            }
+            .Cut => {
+                out.push(d, copied, r.from)
+                copied = r.to
+                changed = true
+            }
+            .Keep => {
+                out.push(d, r.from, r.to)
+                copied = r.to
+            }
+            .Block => {
+                if run(mut s.inner, mut rx, mut ranges, mut t, d, r.from, r.to, mut s.front, mut s.back) {
+                    out.push(d, copied, r.from)
+                    out.push(s.front.d.view_of(), 0, s.front.len)
+                    copied = r.to
+                    changed = true
+                }
+            }
+            _ => {
+                changed = true
+                let text = t.texts[s.command].view_of()
+                let at = r.from
+                while at < r.to {
+                    let end = std.bytes.find_byte(d, at, r.to, t.delim) + 1
+                    match s.act {
+                        .Twice => {
+                            out.push(d, copied, end)
+                            copied = at
+                        }
+                        .Blank => {
+                            out.push(d, copied, end)
+                            out.push_byte(t.delim)
+                            copied = end
+                        }
+                        .After => {
+                            out.push(d, copied, end)
+                            out.push(text, 0, text.len())
+                            copied = end
+                        }
+                        _ => {
+                            out.push(d, copied, at)
+                            out.push(text, 0, text.len() - 1)
+                            out.push_byte(t.delim)
+                            copied = if s.act == .Before { at } else { end }
+                        }
+                    }
+                    at = end
+                }
+            }
+        }
+    }
+    if !changed { return false }
+    if s.act != .Keep && s.show != .Changed { out.push(d, copied, to) }
+    true
+}
+
+/// `y` where some characters take several bytes.
+priv fn translate(y: bsed.script.Mapping, l: bsed.locale.Locale, d: [u8], from: u64, to: u64, mut spare: std.bytes.Bytes, mut out: bsed.page.Page) needs { bsed.locale.C } {
+    spare.clear()
+    let i = from
+    while i < to {
+        let len = l.char_at(d, i, to).len
+        let c = d[i..i + len]
+        for (old, new) in y.wide {
+            if std.bytes.eq(old.view_of(), c) {
+                c = new.view_of()
+                break
+            }
+        }
+        spare.push_bytes(c)
+        i += len
+    }
+    out.push(spare.view_of(), 0, spare.len())
+}
+
+/// Puts in what replaces the match `m`.
+@inline
+priv fn fill(mut r: bsed.regex.Regex, mut t: Tools, which: u64, d: [u8], m: bsed.regex.Span, to: u64, mut out: bsed.page.Page) needs { bsed.locale.C } {
+    let f = t.fillings[which]
+    if f.constant {
+        out.push(f.text.view_of(), 0, f.len)
+        return
+    }
+    if f.has_groups { r.track(d, bsed.regex.line_start(d, m.from, t.delim), std.bytes.find_byte(d, m.to, to, t.delim), m, mut t.groups) } else {
+        t.groups.clear()
+        t.groups.push(m.from)
+        t.groups.push(m.to)
+    }
+    if f.turns {
+        t.spare.clear()
+        bsed.replace.push(t.edits[which], d, t.groups, t.l, mut t.spare)
+        out.push(t.spare.view_of(), 0, t.spare.len())
+        return
+    }
+    for p in f.pieces {
+        if p.len > 0 { out.push(f.text.view_of(), p.from, p.from + p.len) }
+        let i = 2 * p.group.to_u64()
+        if i < t.groups.len() {
+            let from = t.groups[i]
+            let end = t.groups[i + 1]
+            if from != NOWHERE && from < end { out.push(d, from, end) }
+        }
+    }
+}
+
+/// Replaces matches in the lines `d[from..to]`. True if there were any.
+priv fn edit(mut r: bsed.regex.Regex, mut t: Tools, which: u64, show: Show, d: [u8], from: u64, to: u64, mut copied: u64, mut out: bsed.page.Page) -> bool needs { bsed.locale.C } {
+    let number = t.fillings[which].number
+    let every = t.fillings[which].every
+    let c = bsed.hunt.FRESH
+    let m = bsed.regex.Span { from, to: from }
+    let at = from
+    let any = false
+    if number > 1 || show != .All {
+        while at < to && r.next(d, at, to, mut c, mut m) {
+            let end = std.bytes.find_byte(d, m.to, to, t.delim) + 1
+            let start = if m.from <= at { at } else { std.num.max(at, bsed.regex.line_start(d, m.from, t.delim)) }
+            if edit_line(mut r, mut t, which, show, d, start, end, m, mut c, mut copied, mut out) { any = true }
+            at = end
+        }
+        return any
+    }
+    let last = NOWHERE
+    while at < to && r.next(d, at, to, mut c, mut m) {
+        at = m.to
+        let empty = m.from == m.to
+        // Nothing doesn't match right after something did.
+        if !empty || m.from != last {
+            any = true
+            out.push(d, copied, m.from)
+            fill(mut r, mut t, which, d, m, to, mut out)
+            copied = m.to
+            last = m.to
+            if !every {
+                at = std.bytes.find_byte(d, at, to, t.delim) + 1
+                continue
+            }
+        }
+        if empty { at += t.l.char_at(d, at, to).len }
+    }
+    any
+}
+
+/// Replaces matches in the line `d[from..to]`, of which `m` is the first.
+priv fn edit_line(mut r: bsed.regex.Regex, mut t: Tools, which: u64, show: Show, d: [u8], from: u64, to: u64, first: bsed.regex.Span, mut c: bsed.hunt.Cursor, mut copied: u64, mut out: bsed.page.Page) -> bool needs { bsed.locale.C } {
+    let number = t.fillings[which].number
+    let every = t.fillings[which].every
+    let m = first
+    let last = NOWHERE
+    let count: u64 = 0
+    let any = false
+    let begin: u64 = 0
+    loop {
+        let at = m.to
+        let empty = m.from == m.to
+        if !empty || m.from != last {
+            count += 1
+            last = m.to
+            if count >= number {
+                if !any {
+                    any = true
+                    if show == .Changed { copied = from } else { out.push(d, copied, from) }
+                    copied = from
+                    begin = out.len
+                }
+                out.push(d, copied, m.from)
+                fill(mut r, mut t, which, d, m, to, mut out)
+                copied = m.to
+                if !every { break }
+            }
+        }
+        if empty { at += t.l.char_at(d, at, to).len }
+        if at >= to || !r.next(d, at, to, mut c, mut m) { break }
+    }
+    if !any || show == .All { return any }
+    out.push(d, copied, to)
+    copied = to
+    if show == .Double {
+        let n = out.len - begin
+        out.reserve(n)
+        out.d.copy_within(out.len, begin, n)
+        out.len += n
+    }
+    true
+}

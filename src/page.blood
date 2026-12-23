@@ -1,0 +1,39 @@
+/// Text being put together out of many small pieces.
+namespace bsed.page
+
+/// How much is copied at once, needed or not.
+const STEP: u64 = 32
+
+/// The text is the first `len` bytes of `d`. What comes after can be anything.
+pub struct Page { pub d: std.bytes.Bytes, pub len: u64 }
+
+pub fn Page.new() -> Page { Page { d: std.bytes.Bytes.new(), len: 0 } }
+
+pub fn Page.view(p: Page) -> [u8] { p.d.view_range(0, p.len) }
+
+@cold
+priv fn Page.grow(mut p: Page, more: u64) { p.d.resize(std.num.max(2 * p.d.len(), p.len + more + 4 * STEP), 0) }
+
+/// Makes room for `n` more bytes, and for [[bsed.input.PAD]] after them.
+@inline
+pub fn Page.reserve(mut p: Page, n: u64) { if p.len + n + bsed.input.PAD > p.d.len() { p.grow(n) } }
+
+/// Adds `d[from..to]`.
+@inline(always) @overflow(wrap)
+pub fn Page.push(mut p: Page, d: [u8], from: u64, to: u64) requires from <= to && to <= d.len() {
+    let n = to - from
+    p.reserve(n)
+    if n <= STEP && from + STEP <= d.len() {
+        let v = std.simd.u8x32.load_slice(d, from)
+        let o = p.d.slice_mut(p.len, p.len + STEP)
+        std.simd.u8x32.store_slice(v, mut o, 0)
+    } else { p.d.copy_from_slice(p.len, d, from, n) }
+    p.len += n
+}
+
+@inline
+pub fn Page.push_byte(mut p: Page, b: u8) {
+    p.reserve(1)
+    p.d.set(p.len, b)
+    p.len += 1
+}

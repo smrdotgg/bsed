@@ -142,6 +142,27 @@ pub fn Input.take(mut r: Input, join: bool) -> bool needs { std.os.Libc } fails 
     true
 }
 
+/// Finds lines that are there as a whole, reading more if there are none, and returns where they
+/// end. With `mind_last`, not the very last. At `at` if there aren't any.
+pub fn Input.whole_lines(mut r: Input, mind_last: bool) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    loop {
+        if std.bytes.rfind_byte(r.d.view_range(r.at, r.end), r.delim) is .Some(i) {
+            let end = r.at + i + 1
+            if !mind_last || end < r.end { return end }
+            if std.bytes.rfind_byte(r.d.view_range(r.at, r.at + i), r.delim) is .Some(j) { return r.at + j + 1 }
+        }
+        if r.ended { return r.at }
+        r.fill(r.at)?
+    }
+}
+
+/// Goes on after lines that were dealt with.
+pub fn Input.pass(mut r: Input, end: u64, count: u64) {
+    r.at = end
+    r.line += count
+    r.source = r.next
+}
+
 /// Whether the open file has more. With `keep`, the current line has to stay where it is.
 pub fn Input.has_more(mut r: Input, keep: bool) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     while r.at == r.end && !r.ended { r.fill(if keep { r.lo } else { r.at })? }

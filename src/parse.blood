@@ -237,7 +237,13 @@ priv fn Reader.command(mut r: Reader) -> bool needs { bsed.locale.C } fails { bs
                     r.s.commands.push(c)
                     return false
                 }
-                if r.d.byte(r.at) == '\n' { r.at += 1 }
+                if r.d.byte(r.at) == '\n' { r.at += 1 } else if r.d.byte(r.at) == '\\' && r.at + 1 < r.d.len() && r.d.byte(r.at + 1) == '\n' {
+                    // A text can't begin with a backslash that keeps it going.
+                    r.at += 2
+                    c.text.push_byte('\n')
+                    r.s.commands.push(c)
+                    return true
+                }
             } else if r.o.posix {
                 r.at += 1
                 return fail r.bad("expected \\ after `a', `c' or `i'")

@@ -32,6 +32,13 @@ pub enum To {
     Match { which: u32 }
 }
 
+@derive(Copy, Eq)
+pub enum Phase { Idle, Active, Closed }
+
+/// How far the range of a command has come. It goes on up to line `end`.
+@derive(Copy)
+pub struct Range { pub phase: Phase, pub end: u64 }
+
 pub struct Command {
     pub from: From
     pub to: To
