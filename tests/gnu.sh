@@ -23,7 +23,9 @@ esac
 cache=${CACHE:-$here/../build/gnu}
 mkdir -p "$cache"; cache=$(cd "$cache" && pwd)
 tar=$cache/sed-$version.tar.xz
-[ -f "$tar" ] || curl -fsSL --retry 3 -o "$tar" "https://ftp.gnu.org/gnu/sed/sed-$version.tar.xz"
+for from in https://ftp.gnu.org/gnu https://mirrors.kernel.org/gnu https://ftpmirror.gnu.org/gnu; do
+    [ -f "$tar" ] || curl -fsSL --connect-timeout 15 --retry 2 -o "$tar" "$from/sed/sed-$version.tar.xz" || rm -f "$tar"
+done
 echo "$sum  $tar" | sha256sum -c --quiet
 top=$cache/sed-$version
 [ -d "$top" ] || tar -xJf "$tar" -C "$cache"
