@@ -10,7 +10,7 @@ are medians.
 --rivals adds the programs in a folder, such as rivals.sh makes. Only those that print the same as
 GNU sed are timed. --part does every Nth case, to spread them over machines.
 """
-import argparse, hashlib, itertools, json, os, platform, random, re, shlex, statistics, subprocess, sys, threading, time
+import argparse, atexit, hashlib, itertools, json, os, platform, random, re, shlex, shutil, statistics, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 US = "en_US.UTF-8"
@@ -189,8 +189,7 @@ def generate(name, scale):
         yield "end"
 
 
-def make(name, scale):
-    folder = os.path.join(HERE, "data")
+def make(name, scale, folder=os.path.join(HERE, "data")):
     path = os.path.join(folder, f"{name}-{scale:g}")
     if not os.path.exists(path):
         os.makedirs(folder, exist_ok=True)
@@ -308,10 +307,14 @@ def main():
         path = make(data, o.scale * share)
         report(name, shown, locale, compare(names, [[t] + options + [path] for t in programs], locale, o.runs))
 
+    memory = tempfile.mkdtemp(dir="/dev/shm") if os.path.isdir("/dev/shm") else None
+    if memory: atexit.register(shutil.rmtree, memory, True)
+
     def through(name, shown, line, data, locale, writes=False):
         """A case for the shell, in which {0} is the program and {1} the input."""
         if not wanted(f"{name} {shown} {locale}"): return
-        path = make(data, o.scale)
+        # In memory if possible, as the disks of rented machines differ more from one minute to the next than programs do.
+        path = make(data, o.scale, memory) if writes and memory else make(data, o.scale)
         report(name, shown, locale, compare(names, [["sh", "-c", line.format(shlex.quote(t), shlex.quote(path))] for t in programs], locale, o.runs, writes))
 
     through("From a pipe", "cat log | sed s/Mozilla/Netscape/", "cat {1} | {0} s/Mozilla/Netscape/", "log", "C")
