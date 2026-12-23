@@ -4,6 +4,11 @@ namespace bsed.page
 /// How much is copied at once, needed or not.
 const STEP: u64 = 32
 
+/// A page that gets larger than the one is given the other right away, which is enough for most of what
+/// is read at once.
+const SMALL: u64 = 1 << 14
+const LARGE: u64 = 5 << 16
+
 /// The text is the first `len` bytes of `d`. What comes after can be anything.
 pub struct Page {
     pub d: std.bytes.Bytes
@@ -22,8 +27,11 @@ pub fn Page.view(p: Page) -> [u8] { p.d.view_range(0, p.len) }
 @cold
 priv fn Page.grow(mut p: Page, more: u64) {
     let n = std.num.max(std.num.max(2 * p.d.len(), p.first), p.len + more + 4 * STEP)
+    if n > SMALL { n = std.num.max(n, LARGE) }
     // New memory is zero already, and only what gets used of it costs anything.
-    if p.len == 0 { p.d = std.bytes.Bytes.zeroed(n) } else { p.d.resize(n, 0) }
+    let d = std.bytes.Bytes.zeroed(n)
+    d.copy_from_slice(0, p.d.view_of(), 0, p.len)
+    p.d = move d
 }
 
 /// Makes room for `n` more bytes, and for [[bsed.input.PAD]] after them.

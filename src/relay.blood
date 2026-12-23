@@ -9,11 +9,8 @@
 /// If all cycles take the same number of lines, it's enough to count those first.
 namespace bsed.relay
 
-/// Files with less left aren't worth it.
-pub const LEAST: u64 = 1 << 18
 const SMALLEST: u64 = 1 << 16
 const LARGEST: u64 = 1 << 18
-const MOST_WORKERS: u64 = 16
 
 /// A place in the file where a cycle started, and how much had been printed by then.
 @derive(Copy)
@@ -46,12 +43,12 @@ priv struct Common {
 /// `skips` has the number of lines at the start of each block that belong to a cycle from before.
 priv linear struct Relay { lane: bsed.lane.Lane, common: std.sync.Mutex<Common>, skips: Vec<u64> }
 
-/// Runs the script of `m` on part of a file. If that can't go on, for whatever reason, the rest is left
+/// Has up to `most` threads run the script of `m` on part of a file. If that can't go on, for whatever reason, the rest is left
 /// to the caller.
-pub fn run(m: bsed.machine.Machine, t: Track) -> Reached needs { std.os.Libc, std.tasks.Tasks, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { std.os.Errno } {
+pub fn run(m: bsed.machine.Machine, t: Track, most: u64) -> Reached needs { std.os.Libc, std.tasks.Tasks, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { std.os.Errno } {
     let n = t.to - t.from
     let start = Reached { at: t.from, open: false }
-    let workers = std.num.min(std.num.min(std.os.cpu_count(), MOST_WORKERS), n / SMALLEST / 2)
+    let workers = std.num.min(most, n / SMALLEST / 2)
     if workers < 2 { return start }
     let block = std.num.clamp(n / workers / 8, SMALLEST, LARGEST)
     let lane = bsed.lane.Lane.new((n + block - 1) / block, workers)

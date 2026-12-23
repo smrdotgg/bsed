@@ -340,15 +340,14 @@ priv fn Picker.next(mut p: Picker, s: Stage, mut rx: Vec<bsed.regex.Regex>, mut 
 pub fn run(mut stages: Vec<Stage>, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, mut t: Tools, d: [u8], from: u64, to: u64, mut front: bsed.page.Page, mut back: bsed.page.Page) -> bool needs { bsed.locale.C } {
     let changed = false
     for i in 0..stages.len() {
-        back.len = 0
-        let did = if changed {
-            stages[i].work(mut rx, mut ranges, mut t, front.d.view_of(), 0, front.len, mut back)
-        } else { stages[i].work(mut rx, mut ranges, mut t, d, from, to, mut back) }
-        if did {
-            std.mem.swap(mut front, mut back)
-            changed = true
-            if front.len == 0 { break }
+        if !changed {
+            front.len = 0
+            changed = stages[i].work(mut rx, mut ranges, mut t, d, from, to, mut front)
+        } else {
+            back.len = 0
+            if stages[i].work(mut rx, mut ranges, mut t, front.d.view_of(), 0, front.len, mut back) { std.mem.swap(mut front, mut back) }
         }
+        if changed && front.len == 0 { break }
     }
     changed
 }

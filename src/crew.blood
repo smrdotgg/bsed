@@ -9,11 +9,11 @@
 namespace bsed.crew
 
 /// How much a thread takes at once.
-const BLOCK: u64 = 1 << 18
+const BLOCK: u64 = 1 << 17
 /// What it first reads beyond that to find the end of its last line.
 const MORE: u64 = 1 << 12
 /// Less isn't worth it.
-pub const LEAST: u64 = 4 * BLOCK
+pub const LEAST: u64 = 3 * BLOCK
 const MOST_WORKERS: u64 = 16
 const EFAULT: i32 = 14
 
@@ -67,17 +67,14 @@ priv struct Worker {
     back: bsed.page.Page
 }
 
-/// How many threads to use for a part.
-priv fn size_for(p: Part) -> u64 needs { std.os.Libc } {
-    std.num.min(std.num.min(std.os.cpu_count(), MOST_WORKERS), (p.to - p.from) / BLOCK / 2)
-}
+/// How many threads can work on `n` bytes.
+pub fn size_for(n: u64) -> u64 needs { std.os.Libc } { std.num.min(std.num.min(std.os.cpu_count(), MOST_WORKERS), n / BLOCK) }
 
-/// Runs the stages on a part of a file and writes the result to `out`. The lines are counted if
+/// Has `workers` threads run the stages on a part of a file and writes the result to `out`. The lines are counted if
 /// `counts` says so. If the number of the first one is needed, that's `line`, or else 0. This stops
 /// early if the file has got shorter, or before the last lines if they are less than a `group`.
-pub fn run(whole: Part, stages: Vec<bsed.flow.Stage>, regexes: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, tools: bsed.flow.Tools, out: i32, counts: bool, line: u64, group: u64) -> Reached needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C, bsed.posix.Calls } fails { Trouble } {
+pub fn run(whole: Part, stages: Vec<bsed.flow.Stage>, regexes: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, tools: bsed.flow.Tools, out: i32, counts: bool, line: u64, group: u64, workers: u64) -> Reached needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C, bsed.posix.Calls } fails { Trouble } {
     let p = whole
-    let workers = size_for(p)
     let view = bsed.view.View.new(p.raw, p.to)
     let lines: Vec<u64> = []
     if line > 0 {

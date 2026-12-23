@@ -37,6 +37,13 @@ jobs:
       - run: blood check
       - run: blood test
       - run: ./build.sh
+      # One that uses threads wherever it can, so that tests of those don't need large files.
+      - run: |
+          cp src/machine.blood machine.blood
+          sed -i.bak 's/^const LARGE: u64 = .*/const LARGE: u64 = 0/' src/machine.blood
+          ! cmp -s src/machine.blood machine.blood
+          ./build.sh bsed-eager
+          mv machine.blood src/machine.blood
       # Valgrind needs to see the C library.
       - run: blood build --release -o bsed-shared
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -44,6 +51,7 @@ jobs:
           name: bsed-${{ matrix.name }}
           path: |
             bsed
+            bsed-eager
             bsed-shared
           if-no-files-found: error
 
@@ -66,7 +74,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: bsed-${{ matrix.name }}
-      - run: chmod +x bsed
+      - run: chmod +x bsed bsed-eager
       - if: runner.os == 'Linux'
         run: sudo locale-gen en_US.UTF-8
       - name: Get GNU sed 4.10
@@ -88,7 +96,9 @@ jobs:
       - name: Large files on several threads against GNU sed
         env:
           SECS: ${{ inputs.seconds || '90' }}
-        run: tests/cores.py ./bsed --gnu ./gnu-sed --seconds "$SECS" --seed "$GITHUB_RUN_ID"
+        run: |
+          tests/cores.py ./bsed-eager --gnu ./gnu-sed --seconds "$SECS" --seed "$GITHUB_RUN_ID"
+          tests/cores.py ./bsed --gnu ./gnu-sed --seconds "$((SECS / 2))" --seed "$GITHUB_RUN_ID"
       - name: Searches of many bytes at once against GNU sed
         env:
           SECS: ${{ inputs.seconds || '90' }}

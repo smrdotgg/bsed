@@ -5,6 +5,9 @@
 
 What can go wrong here is where one thread's block ends and the next one's starts, so the inputs have
 lines, ranges and joined lines of all lengths there. Exits with 1 if anything differs.
+
+For most scripts these files are too small to be worth several threads. CI also runs this with a bsed
+that starts them anyway, where LARGE in src/machine.blood is 0.
 """
 import argparse, hashlib, os, random, shlex, shutil, signal, subprocess, sys, tempfile, threading, time
 

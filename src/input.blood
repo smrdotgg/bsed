@@ -3,8 +3,10 @@ namespace bsed.input
 
 /// Bytes past the end of what was read that can be looked at.
 pub const PAD: u64 = 64
-/// The most to read at once.
+/// The most to read at once from a pipe, so that the other side has to wait less often.
 const CHUNK: u64 = 1 << 18
+/// The same for a file. A little memory over and over is faster than a lot that is new.
+const BITE: u64 = 1 << 16
 /// The most to read at first. Often that's enough.
 const TASTE: u64 = (1 << 13) - PAD - 1
 
@@ -24,6 +26,10 @@ pub struct Input {
     broken: bool
     /// Nothing of it has been read.
     fresh: bool
+    /// The most to read next.
+    most: u64
+    /// How much of it has been read.
+    got: u64
     /// The file that the current line is from, counting from 1.
     pub source: u64
     /// Read bytes that no line has been made of are `d[at..end]`.
@@ -62,7 +68,7 @@ pub fn Input.new(files: Vec<std.bytes.Bytes>, separate: bool, delim: u8, careful
     let all = files.clone()
     if all.is_empty() { all.push(std.bytes.Bytes.from_vec(std.bytes.of_str("-"))) }
     Input {
-        files: move all, next: 0, separate, delim, careful, raw: -1, ended: true, broken: false, fresh: true, source: 0,
+        files: move all, next: 0, separate, delim, careful, raw: -1, ended: true, broken: false, fresh: true, most: TASTE, got: 0, source: 0,
         d: std.bytes.Bytes.zeroed(TASTE + 1 + PAD), at: 0, end: 0, line: 0, lo: 0, hi: 0, whole: true, moves: 0, near: FAR, ends: 0, shares: false, place: 0, stop: 0,
     }
 }
@@ -90,6 +96,8 @@ pub fn Input.begin(mut r: Input, raw: i32) {
     r.raw = raw
     r.ended = false
     r.fresh = true
+    r.most = TASTE
+    r.got = 0
     r.near = FAR
 }
 
@@ -101,6 +109,7 @@ pub fn Input.begin_at(mut r: Input, raw: i32, from: u64, stop: u64) {
     r.stop = stop
     r.ended = false
     r.fresh = false
+    r.most = CHUNK
     r.at = 0
     r.end = 0
     r.lo = 0
@@ -111,6 +120,9 @@ pub fn Input.begin_at(mut r: Input, raw: i32, from: u64, stop: u64) {
 
 /// The offset in the file of what comes next, if this is one of several.
 pub fn Input.offset(r: Input) -> u64 { r.place - std.num.min(r.end - r.at, r.place) }
+
+/// How much of the open file has been made into lines.
+pub fn Input.used(r: Input) -> u64 { r.got - std.num.min(r.end - r.at, r.got) }
 
 /// The offset in the file of the current line.
 pub fn Input.offset_of_line(r: Input) -> u64 { r.offset() - (r.at - r.lo) }
@@ -159,13 +171,16 @@ priv fn Input.fill(mut r: Input, keep: u64) needs { std.os.Libc } fails { std.os
     let size = r.d.len() - PAD
     // The buffer is small until it turns out that there is more.
     if size < CHUNK && size - r.end < TASTE / 2 {
-        r.d.resize(CHUNK + PAD, 0)
+        // What isn't used of new memory costs nothing.
+        let d = std.bytes.Bytes.zeroed(CHUNK + PAD)
+        d.copy_from_slice(0, r.d.view_of(), 0, r.end)
+        r.d = move d
         size = CHUNK
         r.moves += 1
         bsed.posix.widen(r.raw)
     }
     let least = if size < CHUNK { TASTE / 2 } else { CHUNK / 2 }
-    if keep > 0 && size - r.end < least {
+    if keep > 0 && (size - r.end < least || r.end - keep < TASTE) {
         r.d.copy_within(0, keep, r.end - keep)
         r.end -= keep
         r.at -= keep
@@ -179,8 +194,9 @@ priv fn Input.fill(mut r: Input, keep: u64) needs { std.os.Libc } fails { std.os
         size = r.d.len() - PAD
         r.moves += 1
     }
-    let most = if r.careful && bsed.posix.place(r.raw).is_none() { 1 } else { std.num.min(size - r.end - 1, if r.fresh { TASTE } else { CHUNK }) }
+    let most = if r.careful && bsed.posix.place(r.raw).is_none() { 1 } else { std.num.min(size - r.end - 1, r.most) }
     r.fresh = false
+    if r.most == TASTE { r.most = if bsed.posix.place(r.raw).is_some() { BITE } else { CHUNK } }
     let n: u64 = 0
     if r.shares {
         // This wouldn't be worth it.
@@ -191,6 +207,7 @@ priv fn Input.fill(mut r: Input, keep: u64) needs { std.os.Libc } fails { std.os
     } else { n = bsed.posix.read(r.raw, mut r.d.slice_mut(r.end, r.end + most))? }
     if n == 0 { r.ended = true }
     r.end += n
+    r.got += n
 }
 
 /// Where the next line ends, or `end` if that isn't there yet.

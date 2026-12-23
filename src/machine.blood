@@ -102,6 +102,7 @@ pub struct Machine {
     back: bsed.page.Page
     /// The last file that several threads could have worked on.
     shared: u64
+    trial: Trial
     /// Some input couldn't be read.
     failed: bool
 }
@@ -121,6 +122,20 @@ priv struct Code { when: When, negated: bool, gathers: bool, name: u8, regex: u3
 priv struct Gap { moves: u64, from: u64, to: u64 }
 
 const NO_GAP: Gap = Gap { moves: std.u64.MAX, from: 0, to: 0 }
+
+/// How fast one thread is with a file: at time `since` it had `used` so many bytes, with others `left`.
+/// That was after so many `rounds`.
+@derive(Copy)
+priv struct Trial { file: u64, left: u64, used: u64, since: u64, rounds: u64, moves: u64 }
+
+/// Several threads are worth it for sure if there is this much to do.
+const LARGE: u64 = 1 << 25
+/// A round of less says nothing about the next.
+const FAIR: u64 = 1 << 15
+/// How long the rest has to take for one thread before others are worth starting, in nanoseconds, and
+/// for each further one.
+const WORTH: u64 = 2000000
+const SHARE: u64 = 1000000
 
 /// Whether cycles depend only on what is in the pattern space and held, and on the lines that follow.
 /// It mustn't be certain that all lines end up in one cycle.
@@ -213,7 +228,7 @@ pub fn Machine.new(move o: Options, move s: bsed.script.Script, files: Vec<std.b
         gaps: Vec.filled(s.regexes.len(), NO_GAP), touched: false, lulls: Vec.filled(s.regexes.len(), NO_GAP), pause: 0, dull: 0,
         ranges: Vec.filled(n, bsed.script.Range { phase: .Idle, end: 0 }), last: bsed.script.AGAIN, replaced: false, later: [], groups: [],
         readers: move readers, draft: .None, failed: false,
-        glides, counts, loose, asks: s.commands.any { c => c.name == 't' || c.name == 'T' }, plan: bsed.plan.Plan.none(), tools: move tools, front: bsed.page.Page.new(), back: bsed.page.Page.new(), shared: 0,
+        glides, counts, loose, asks: s.commands.any { c => c.name == 't' || c.name == 'T' }, plan: bsed.plan.Plan.none(), tools: move tools, front: bsed.page.Page.new(), back: bsed.page.Page.new(), shared: 0, trial: Trial { file: 0, left: 0, used: 0, since: 0, rounds: 0, moves: 0 },
     }
 }
 
@@ -234,7 +249,7 @@ priv fn Machine.run_all(mut m: Machine) -> u8 needs { std.os.Libc, std.tasks.Tas
     if m.o.debug { m.trace_script()? }
     let code: u8 = 0
     loop {
-        if m.loose && m.shared != m.input.next && m.is_clean(false) { m.relay()? }
+        if m.loose && m.may_need_help() && m.is_clean(false) { m.relay()? }
         if m.glides { m.glide()? }
         if !m.next_line()? { break }
         if m.o.debug { m.trace_input()? }
@@ -242,7 +257,7 @@ priv fn Machine.run_all(mut m: Machine) -> u8 needs { std.os.Libc, std.tasks.Tas
         while outcome is .Again {
             outcome = m.cycle()?
             m.finish_cycle(outcome)?
-            if outcome is .Again && m.loose && m.shared != m.input.next && m.input.source == m.input.next && m.is_clean(true) {
+            if outcome is .Again && m.loose && m.may_need_help() && m.input.source == m.input.next && m.is_clean(true) {
                 // Others can help from here on, unless the line is still from the file before.
                 m.input.untake()
                 break
@@ -484,12 +499,16 @@ priv fn Machine.relay(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, std.
     if m.input.raw < 0 { return }
     m.replan()
     if m.plan.good && m.plan.is_free && m.plan.until == NOWHERE { return }
-    m.shared = m.input.next
     // What comes last depends on the next file.
-    if m.main_open || m.streams[m.main].eager || !m.input.separate && m.input.has_next() { return }
-    let .Some((from, to)) = m.input.left(bsed.relay.LEAST) else { return }
+    if m.main_open || m.streams[m.main].eager || !m.input.separate && m.input.has_next() {
+        m.shared = m.input.next
+        return
+    }
+    let workers = m.find_help()
+    if workers < 2 { return }
+    let .Some((from, to)) = m.input.left(bsed.crew.LEAST) else { return }
     if try { m.streams[m.main].flush()? } is .Err(b) { return fail b.fault() }
-    match try { bsed.relay.run(m, bsed.relay.Track { raw: m.input.raw, from, to, out: m.streams[m.main].raw })? } {
+    match try { bsed.relay.run(m, bsed.relay.Track { raw: m.input.raw, from, to, out: m.streams[m.main].raw }, workers)? } {
         .Ok(r) => {
             m.input.skip_to(r.at, 0)
             m.main_open = r.open
@@ -515,10 +534,15 @@ priv fn Machine.glide(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed
         if n < m.pause { return }
         m.replan()
         if !m.plan.good { return }
-        if m.shared != m.input.next && m.plan.is_free && m.plan.until == NOWHERE {
-            m.shared = m.input.next
+        if m.may_need_help() && m.plan.is_free && m.plan.until == NOWHERE {
             // Nobody needs to see lines that nothing comes of.
-            if m.plan.drops() && !(m.plan.minds_last && m.counts) { m.input.skip_rest(m.plan.minds_last) } else { m.share()? }
+            if m.plan.drops() && !(m.plan.minds_last && m.counts) {
+                m.shared = m.input.next
+                m.input.skip_rest(m.plan.minds_last)
+            } else {
+                let workers = m.find_help()
+                if workers > 1 { m.share(workers)? }
+            }
         }
         let end = match try { m.input.whole_lines(m.plan.minds_last)? } {
             .Ok(x) => x
@@ -554,6 +578,34 @@ priv fn Machine.glide(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed
     }
 }
 
+/// Whether more has been read since [[Machine.find_help]] last had a look.
+@inline
+priv fn Machine.may_need_help(m: Machine) -> bool { m.shared != m.input.next && (m.trial.file != m.input.next || m.trial.moves != m.input.moves) }
+
+/// How many threads should do the rest of the file, or 0 to go on with this one for now. Starting
+/// others takes longer than one needs for a file of a few MB with a simple script. So one does the
+/// first few rounds, and its time tells.
+priv fn Machine.find_help(mut m: Machine) -> u64 needs { std.os.Libc } {
+    let now = std.perf.now_ns()
+    let t = m.trial
+    let used = m.input.used()
+    let is_new = t.file != m.input.next
+    let left: u64 = 0
+    if !is_new { left = t.left - std.num.min(t.left, used - std.num.min(used, t.used)) } else if m.input.left(bsed.crew.LEAST) is .Some((from, to)) { left = to - from }
+    let most = bsed.crew.size_for(left)
+    if most < 2 || (is_new && left >= LARGE) {
+        m.shared = m.input.next
+        return most
+    }
+    m.trial = Trial { file: m.input.next, left, used, since: now, rounds: if is_new { 0 } else { t.rounds + 1 }, moves: m.input.moves }
+    if is_new || used < t.used + FAIR { return 0 }
+    // Memory that is used for the first time makes the first round several times slower.
+    let time = (now - t.since) * (left / 1024) / ((used - t.used) / 1024) / (if t.rounds < 2 { 4 } else { 1 })
+    if time < WORTH { return 0 }
+    m.shared = m.input.next
+    std.num.min(most, 1 + time / SHARE)
+}
+
 /// How far lines go on up to `end` that don't have to be taken one at a time.
 priv fn Machine.lull(mut m: Machine, end: u64) -> u64 needs { bsed.locale.C } {
     let at = m.input.at
@@ -571,13 +623,13 @@ priv fn Machine.lull(mut m: Machine, end: u64) -> u64 needs { bsed.locale.C } {
 }
 
 /// Has several threads work on the rest of a large file, except for a last line that is different.
-priv fn Machine.share(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
+priv fn Machine.share(mut m: Machine, workers: u64) needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
     if m.main_open || m.streams[m.main].eager { return }
     let .Some((from, to)) = m.input.rest(m.plan.minds_last, bsed.crew.LEAST) else { return }
     let part = bsed.crew.Part { raw: m.input.raw, from, to }
     if try { m.streams[m.main].flush()? } is .Err(b) { return fail b.fault() }
     let line = if m.plan.group > 1 { 1 } else if m.plan.has_steps { m.input.line + 1 } else { 0 }
-    match try { bsed.crew.run(part, m.plan.stages, m.s.regexes, mut m.ranges, m.tools, m.streams[m.main].raw, m.counts, line, m.plan.group)? } {
+    match try { bsed.crew.run(part, m.plan.stages, m.s.regexes, mut m.ranges, m.tools, m.streams[m.main].raw, m.counts, line, m.plan.group, workers)? } {
         .Ok(r) => m.input.skip_to(r.at, r.lines)
         .Err(t) => return fail if t.reading { m.unreadable(t.errno) } else { m.streams[m.main].broken(t.errno) }
     }
