@@ -33,70 +33,110 @@ pub fn share(b: u8) -> u64 {
 
 const LETTERS: [u8; 26] = [70, 14, 30, 35, 100, 20, 18, 40, 60, 2, 8, 40, 25, 60, 60, 20, 2, 55, 55, 75, 28, 10, 15, 4, 15, 2]
 
+/// A text whose bytes can have some bits set or not: a letter in either case has the one that makes it
+/// a small letter.
+pub struct Text { pub bytes: Vec<u8>, pub loose: Vec<u8> }
+
 /// A text to look for.
 pub struct Needle {
     pub text: Vec<u8>
+    loose: Vec<u8>
+    pub is_loose: bool
     /// Offsets of two rare bytes in it, the same if it has only one.
     k1: u64
     k2: u64
     /// Its first bytes, at most eight, and which bits those are.
     head: u64
     bits: u64
+    ease: u64
     /// How often it's likely to turn up, in a million bytes.
     pub odds: u64
 }
 
 /// One that finds nothing, for patterns that have no such text.
-pub fn Needle.none() -> Needle { Needle { text: [], k1: 0, k2: 0, head: 0, bits: 0, odds: std.u64.MAX } }
+pub fn Needle.none() -> Needle { Needle { text: [], loose: [], is_loose: false, k1: 0, k2: 0, head: 0, bits: 0, ease: 0, odds: std.u64.MAX } }
 
 @inline(always)
 pub fn Needle.is_some(n: Needle) -> bool { !n.text.is_empty() }
 
-pub fn Needle.new(text: [u8]) -> Needle requires text.len() > 0 {
-    let m = text.len()
+pub fn Needle.new(t: Text) -> Needle requires t.bytes.len() > 0 && t.loose.len() == t.bytes.len() {
+    let m = t.bytes.len()
+    let shares: Vec<u64> = Vec.from_fn(m) { i => share(t.bytes[i]) + (if t.loose[i] == 0 { 0 } else { share(t.bytes[i] & ~t.loose[i]) }) }
     let k1: u64 = 0
-    for i in 1..m { if share(text[i]) < share(text[k1]) { k1 = i } }
+    for i in 1..m { if shares[i] < shares[k1] { k1 = i } }
     let k2 = k1
-    for i in 0..m { if i != k1 && (k2 == k1 || share(text[i]) < share(text[k2])) { k2 = i } }
+    for i in 0..m { if i != k1 && (k2 == k1 || shares[i] < shares[k2]) { k2 = i } }
     let head: u64 = 0
+    let ease: u64 = 0
     let n = std.num.min(m, 8)
-    for i in 0..n { head |= text[i].to_u64() << (8 * i) }
-    let odds = share(text[k1]) * 1000
-    if m > 1 { odds = odds * share(text[k2]) / 1000 }
+    for i in 0..n {
+        head |= t.bytes[i].to_u64() << (8 * i)
+        ease |= t.loose[i].to_u64() << (8 * i)
+    }
+    let odds = shares[k1] * 1000
+    if m > 1 { odds = odds * shares[k2] / 1000 }
     for i in 0..m { if i != k1 && i != k2 { odds = odds / 4 } }
-    let own: Vec<u8> = []
-    own.push_bytes(text)
-    Needle { text: own, k1, k2, head, bits: if n == 8 { std.u64.MAX } else { (1u64 << (8 * n)) - 1 }, odds }
+    Needle { text: t.bytes.clone(), loose: t.loose.clone(), is_loose: t.loose.any { x => x != 0 }, k1, k2, head, bits: if n == 8 { std.u64.MAX } else { (1u64 << (8 * n)) - 1 }, ease, odds }
 }
+
+/// Byte `k` of it in every place, and the bits that don't matter there. If it's known that all do,
+/// `loose` is false.
+@inline(always)
+priv fn Needle.key(n: Needle, k: u64) -> simd<u8, 32> { std.simd.u8x32.splat(n.text[k]) }
+
+@inline(always)
+priv fn Needle.slack(n: Needle, k: u64, loose: bool) -> simd<u8, 32> { std.simd.u8x32.splat(if loose { n.loose[k] } else { 0 }) }
+
+@inline(always)
+priv fn ease(v: simd<u8, 32>, slack: simd<u8, 32>, loose: bool) -> simd<u8, 32> { if loose { v | slack } else { v } }
 
 @inline(always) @overflow(wrap)
 priv fn Needle.is_at(n: Needle, d: [u8], at: u64) -> bool {
+    if at + 8 > d.len() { return n.is_last_at(d, at) }
+    ((std.bytes.load_u64_le(d, at) | n.ease) ^ n.head) & n.bits == 0 && (n.text.len() <= 8 || n.is_rest_at(d, at))
+}
+
+/// The parts of [[Needle.is_at]] that are rarely needed: at the end of a buffer, and after the first
+/// eight bytes.
+@inline(never)
+priv fn Needle.is_last_at(n: Needle, d: [u8], at: u64) -> bool { n.is_from_at(0, d, at) }
+
+@inline(never)
+priv fn Needle.is_rest_at(n: Needle, d: [u8], at: u64) -> bool { n.is_from_at(8, d, at) }
+
+@inline(always)
+priv fn Needle.is_from_at(n: Needle, k: u64, d: [u8], at: u64) -> bool {
     let m = n.text.len()
     if at + m > d.len() { return false }
-    if at + 8 > d.len() { return std.bytes.eq(d[at..at + m], n.text) }
-    if (std.bytes.load_u64_le(d, at) ^ n.head) & n.bits != 0 { return false }
-    m <= 8 || std.bytes.eq(d[at + 8..at + m], n.text.view_of()[8..])
+    if !n.is_loose { return std.bytes.eq(d[at + k..at + m], n.text.view_of()[k..]) }
+    for i in k..m { if d[at + i] | n.loose[i] != n.text[i] { return false } }
+    true
 }
 
 /// The same as [[Needle.next]] for someone who looks once.
 @inline
 pub fn Needle.first(n: Needle, d: [u8], from: u64, to: u64) -> u64 requires from <= to && to <= d.len() {
-    if n.text.len() == 1 { return std.bytes.find_byte(d, from, to, n.text[0]) }
+    if n.text.len() == 1 && !n.is_loose { return std.bytes.find_byte(d, from, to, n.text[0]) }
     let c = FRESH
     n.next(d, from, to, mut c)
 }
 
 /// Where the text is next in `d[from..to]`, or `to`.
-@overflow(wrap)
-pub fn Needle.next(n: Needle, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64 requires from <= to && to <= d.len() {
+pub fn Needle.next(n: Needle, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64 requires from <= to && to <= d.len() { if n.is_loose { n.next_as(true, d, from, to, mut c) } else { n.next_as(false, d, from, to, mut c) } }
+
+/// The same with a `loose` that the compiler knows.
+@inline(always) @overflow(wrap)
+priv fn Needle.next_as(n: Needle, loose: bool, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64 {
     let m = n.text.len()
     if to - from < m { return to }
     let last = to - m
     let base = c.base
     let mask: u32 = 0
     if from - base < STRIDE { mask = c.mask & (std.u32.MAX << (from - base).to_u32()) } else { base = from - STRIDE }
-    let a = std.simd.u8x32.splat(n.text[n.k1])
-    let b = std.simd.u8x32.splat(n.text[n.k2])
+    let a = n.key(n.k1)
+    let b = n.key(n.k2)
+    let la = n.slack(n.k1, loose)
+    let lb = n.slack(n.k2, loose)
     let zero = std.simd.u8x32.splat(0)
     let k1 = n.k1
     let k2 = n.k2
@@ -123,10 +163,10 @@ pub fn Needle.next(n: Needle, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64
                 let j: u64 = 0
                 while j <= end {
                     // These are 0 where both bytes are right.
-                    let v0 = (std.simd.u8x32.load(one, j) ^ a) | (std.simd.u8x32.load(two, j) ^ b)
-                    let v1 = (std.simd.u8x32.load(one, j + STRIDE) ^ a) | (std.simd.u8x32.load(two, j + STRIDE) ^ b)
-                    let v2 = (std.simd.u8x32.load(one, j + 2 * STRIDE) ^ a) | (std.simd.u8x32.load(two, j + 2 * STRIDE) ^ b)
-                    let v3 = (std.simd.u8x32.load(one, j + 3 * STRIDE) ^ a) | (std.simd.u8x32.load(two, j + 3 * STRIDE) ^ b)
+                    let v0 = (ease(std.simd.u8x32.load(one, j), la, loose) ^ a) | (ease(std.simd.u8x32.load(two, j), lb, loose) ^ b)
+                    let v1 = (ease(std.simd.u8x32.load(one, j + STRIDE), la, loose) ^ a) | (ease(std.simd.u8x32.load(two, j + STRIDE), lb, loose) ^ b)
+                    let v2 = (ease(std.simd.u8x32.load(one, j + 2 * STRIDE), la, loose) ^ a) | (ease(std.simd.u8x32.load(two, j + 2 * STRIDE), lb, loose) ^ b)
+                    let v3 = (ease(std.simd.u8x32.load(one, j + 3 * STRIDE), la, loose) ^ a) | (ease(std.simd.u8x32.load(two, j + 3 * STRIDE), lb, loose) ^ b)
                     if (std.simd.u8x32.min(std.simd.u8x32.min(v0, v1), std.simd.u8x32.min(v2, v3)) == zero).any() {
                         for v in [v0, v1, v2, v3] {
                             mask = (v == zero).bitmask()
@@ -143,7 +183,7 @@ pub fn Needle.next(n: Needle, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64
         if mask != 0 { continue }
         if base > last { return to }
         if base + STRIDE + m <= d.len() {
-            mask = ((std.simd.u8x32.load_slice(d, base + k1) == a) & (std.simd.u8x32.load_slice(d, base + k2) == b)).bitmask()
+            mask = ((ease(std.simd.u8x32.load_slice(d, base + k1), la, loose) == a) & (ease(std.simd.u8x32.load_slice(d, base + k2), lb, loose) == b)).bitmask()
             continue
         }
         // Close to the end of the buffer.
@@ -158,6 +198,68 @@ pub fn Needle.next(n: Needle, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64
     }
 }
 
+/// Goes through the lines of `d[from..to]` up to `stop` or a bit further, and adds those to `out` that
+/// have this text, or those that don't if it's not to `keep` them. Says where the first line starts
+/// that it didn't get to, and adds up how many have it. Better than [[Needle.next]] if that's many.
+pub fn Needle.sift(x: Needle, keep: bool, delim: u8, d: [u8], from: u64, stop: u64, to: u64, mut hits: u64, mut out: bsed.page.Page) -> u64 requires from <= stop && stop <= to && to <= d.len() {
+    if x.is_loose { x.sift_as(true, keep, delim, d, from, stop, to, mut hits, mut out) } else { x.sift_as(false, keep, delim, d, from, stop, to, mut hits, mut out) }
+}
+
+/// The same with a `loose` that the compiler knows.
+@inline(always) @overflow(wrap)
+priv fn Needle.sift_as(x: Needle, loose: bool, keep: bool, delim: u8, d: [u8], from: u64, stop: u64, to: u64, mut hits: u64, mut out: bsed.page.Page) -> u64 {
+    let m = x.text.len()
+    if to - from < 2 * STRIDE + m { return from }
+    let span = to - from - m
+    let all = d[from..from + span]
+    let one = d[from + x.k1..from + x.k1 + span]
+    let two = d[from + x.k2..from + x.k2 + span]
+    if all.len() < 2 * STRIDE || one.len() != all.len() || two.len() != all.len() { return from }
+    let a = x.key(x.k1)
+    let b = x.key(x.k2)
+    let la = x.slack(x.k1, loose)
+    let lb = x.slack(x.k2, loose)
+    let e = std.simd.u8x32.splat(delim)
+    let last = all.len() - 2 * STRIDE
+    let j: u64 = 0
+    // The line it's in, whether that has the text, and the first line that is still to be copied.
+    let line = from
+    let has = false
+    let left = from
+    while j <= last && line < stop {
+        let v0 = (ease(std.simd.u8x32.load(one, j), la, loose) == a) & (ease(std.simd.u8x32.load(two, j), lb, loose) == b)
+        let v1 = (ease(std.simd.u8x32.load(one, j + STRIDE), la, loose) == a) & (ease(std.simd.u8x32.load(two, j + STRIDE), lb, loose) == b)
+        let mask = v0.bitmask().to_u64() | v1.bitmask().to_u64() << 32
+        let ends = (std.simd.u8x32.load(all, j) == e).bitmask().to_u64() | (std.simd.u8x32.load(all, j + STRIDE) == e).bitmask().to_u64() << 32
+        let base = from + j
+        j += 2 * STRIDE
+        while ends != 0 {
+            // What is in front of the end of this line.
+            let own = mask & (ends ^ (ends - 1))
+            mask ^= own
+            while own != 0 && !has {
+                has = x.is_at(d, base + own.trailing_zeros())
+                own &= own - 1
+            }
+            let next = base + ends.trailing_zeros() + 1
+            if has { hits += 1 }
+            if has != keep {
+                if left < line { out.push(d, left, line) }
+                left = next
+            }
+            line = next
+            has = false
+            ends &= ends - 1
+        }
+        while mask != 0 && !has {
+            has = x.is_at(d, base + mask.trailing_zeros())
+            mask &= mask - 1
+        }
+    }
+    if left < line { out.push(d, left, line) }
+    line
+}
+
 /// After so many bytes with nothing to replace, it is better to look for the next place first and
 /// then copy everything before it together.
 const IDLE: u64 = 1024
@@ -166,16 +268,23 @@ const IDLE: u64 = 1024
 /// there are: everywhere, or only once in each line. There is one at `from`, the first in its line.
 /// Says up to where it got before it ran out of room, or of things to do. That's `from` if this is
 /// too close to the end of the buffer.
-@overflow(wrap)
 pub fn Needle.replace(x: Needle, words: simd<u8, 32>, n: u64, every: bool, delim: u8, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) -> u64 requires from <= to && to <= d.len() {
+    if x.is_loose { x.replace_as(true, words, n, every, delim, d, from, to, mut out) } else { x.replace_as(false, words, n, every, delim, d, from, to, mut out) }
+}
+
+/// The same with a `loose` that the compiler knows.
+@inline(always) @overflow(wrap)
+priv fn Needle.replace_as(x: Needle, loose: bool, words: simd<u8, 32>, n: u64, every: bool, delim: u8, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) -> u64 {
     let m = x.text.len()
     if d.len() < STRIDE + m { return from }
     out.reserve(LOT)
     let base = out.len
     let room = out.d.len() - base
     let o = out.d.slice_mut(base, base + room)
-    let a = std.simd.u8x32.splat(x.text[x.k1])
-    let b = std.simd.u8x32.splat(x.text[x.k2])
+    let a = x.key(x.k1)
+    let b = x.key(x.k2)
+    let la = x.slack(x.k1, loose)
+    let lb = x.slack(x.k2, loose)
     let end = std.simd.u8x32.splat(delim)
     // The same bytes three times, for the compiler to see that places which are good for one are for all.
     let span = d.len() - m
@@ -190,10 +299,10 @@ pub fn Needle.replace(x: Needle, words: simd<u8, 32>, n: u64, every: bool, delim
     let stop = std.num.min(from + IDLE, to)
     while i <= last && w <= most {
         let span = std.num.min(std.num.min(last - i, most - w), stop - i) + STRIDE
-        let passed = copy_blocks(all[i..i + span], one[i..i + span], two[i..i + span], a, b, mut o[w..w + span])
+        let passed = if loose { copy_blocks_loosely(all[i..i + span], one[i..i + span], two[i..i + span], a, b, la, lb, mut o[w..w + span]) } else { copy_blocks(all[i..i + span], one[i..i + span], two[i..i + span], a, b, mut o[w..w + span]) }
         i += passed
         w += passed
-        let mask = ((std.simd.u8x32.load_slice(one, i) == a) & (std.simd.u8x32.load_slice(two, i) == b)).bitmask()
+        let mask = ((ease(std.simd.u8x32.load_slice(one, i), la, loose) == a) & (ease(std.simd.u8x32.load_slice(two, i), lb, loose) == b)).bitmask()
         while mask != 0 && !x.is_at(d, i + mask.trailing_zeros().to_u64()) { mask &= mask - 1 }
         if mask == 0 {
             i += STRIDE
@@ -239,17 +348,75 @@ pub fn Needle.replace(x: Needle, words: simd<u8, 32>, n: u64, every: bool, delim
     i
 }
 
+/// Does what [[Needle.replace]] does everywhere, for `words` that are as long as the text. All that is
+/// copied stays at the same distance then, so that's done without looking, and the words go on top.
+@overflow(wrap)
+pub fn Needle.cover(x: Needle, words: simd<u8, 32>, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) -> u64 requires from <= to && to <= d.len() {
+    let m = x.text.len()
+    if m > STRIDE || x.is_loose || to - from < 2 * STRIDE + m { return from }
+    let span = to - from - m
+    out.reserve(span)
+    let base = out.len
+    let own: [u8; 32] = [0; 32]
+    let used: [u8; 32] = [0; 32]
+    for i in 0..m {
+        own[i] = x.text[i]
+        used[i] = 0xFF
+    }
+    let mine = std.simd.u8x32.from_array(used)
+    let n = lay(d[from..from + span], d[from + x.k1..from + x.k1 + span], d[from + x.k2..from + x.k2 + span], x.text[x.k1], x.text[x.k2], std.simd.u8x32.from_array(own), words & mine, mine, m, mut out.d.slice_mut(base, base + span))
+    out.len = base + n
+    from + n
+}
+
+/// Copies `d` to `o` with `words` in place of `own`, and says how much. `one` and `two` are what comes
+/// at the places of its rare bytes `a` and `b`. The first `m` bytes count, as `mine` says.
+@inline(never) @overflow(wrap)
+priv fn lay(d: [u8], one: [u8], two: [u8], a: u8, b: u8, own: simd<u8, 32>, words: simd<u8, 32>, mine: simd<u8, 32>, m: u64, mut o: [u8]) -> u64 {
+    if d.len() < 2 * STRIDE || one.len() != d.len() || two.len() != d.len() || o.len() != d.len() { return 0 }
+    let va = std.simd.u8x32.splat(a)
+    let vb = std.simd.u8x32.splat(b)
+    let zero = std.simd.u8x32.splat(0)
+    let end = d.len() - 2 * STRIDE
+    std.simd.u8x32.store(std.simd.u8x32.load(d, 0), mut o, 0)
+    let j: u64 = 0
+    // Where the last one ends.
+    let done: u64 = 0
+    while j <= end {
+        // Always a block ahead, as words can go on there.
+        std.simd.u8x32.store(std.simd.u8x32.load(d, j + STRIDE), mut o, j + STRIDE)
+        let both = (std.simd.u8x32.load(one, j) == va) & (std.simd.u8x32.load(two, j) == vb)
+        let mask = both.bitmask()
+        while mask != 0 {
+            let p = j + mask.trailing_zeros().to_u64()
+            mask &= mask - 1
+            let v = std.simd.u8x32.load_slice(d, p)
+            if p < done || ((v ^ own) & mine != zero).any() { continue }
+            std.simd.u8x32.store_slice((v & ~mine) | words, mut o, p)
+            done = p + m
+        }
+        j += STRIDE
+    }
+    std.num.max(j, done)
+}
+
 /// Copies blocks of `d` to `o`, up to the first where `one` has `a` at the same offset as `two` has
 /// `b`, or the last that fits. That's copied as well. Says where it is. All are as long. This is a
 /// function of its own so that it has all registers.
-@inline(never) @overflow(wrap)
-priv fn copy_blocks(d: [u8], one: [u8], two: [u8], a: simd<u8, 32>, b: simd<u8, 32>, mut o: [u8]) -> u64 {
+@inline(never)
+priv fn copy_blocks(d: [u8], one: [u8], two: [u8], a: simd<u8, 32>, b: simd<u8, 32>, mut o: [u8]) -> u64 { copy_blocks_as(false, d, one, two, a, b, a, b, mut o) }
+
+@inline(never)
+priv fn copy_blocks_loosely(d: [u8], one: [u8], two: [u8], a: simd<u8, 32>, b: simd<u8, 32>, la: simd<u8, 32>, lb: simd<u8, 32>, mut o: [u8]) -> u64 { copy_blocks_as(true, d, one, two, a, b, la, lb, mut o) }
+
+@inline(always) @overflow(wrap)
+priv fn copy_blocks_as(loose: bool, d: [u8], one: [u8], two: [u8], a: simd<u8, 32>, b: simd<u8, 32>, la: simd<u8, 32>, lb: simd<u8, 32>, mut o: [u8]) -> u64 {
     if d.len() < STRIDE || one.len() != d.len() || two.len() != d.len() || o.len() != d.len() { return 0 }
     let end = d.len() - STRIDE
     let j: u64 = 0
     while j <= end {
         std.simd.u8x32.store(std.simd.u8x32.load(d, j), mut o, j)
-        if ((std.simd.u8x32.load(one, j) == a) & (std.simd.u8x32.load(two, j) == b)).any() { return j }
+        if ((ease(std.simd.u8x32.load(one, j), la, loose) == a) & (ease(std.simd.u8x32.load(two, j), lb, loose) == b)).any() { return j }
         j += STRIDE
     }
     j - STRIDE
@@ -340,7 +507,7 @@ priv fn share_of(set: [u64; 4]) -> u64 {
 
 /// Tables such that `lo[b & 15] & hi[b >> 4]` isn't 0 for any byte of the set, and is for most
 /// others. And how many kinds of rows the set has.
-priv fn nibbles(set: [u64; 4]) -> ([u8; 16], [u8; 16], u64) {
+pub fn nibbles(set: [u64; 4]) -> ([u8; 16], [u8; 16], u64) {
     let lo: [u8; 16] = [0; 16]
     let hi: [u8; 16] = [0; 16]
     let rows: [u16; 16] = [0; 16]
@@ -396,6 +563,10 @@ priv fn Sieve.block(s: Sieve, count: u64, tight: bool, d: [u8], at: u64) -> simd
 /// One bit per byte: whether it isn't 0.
 @inline(always)
 priv fn bits_of(v: simd<u8, 32>) -> u32 { ~(v == std.simd.u8x32.splat(0)).bitmask() }
+
+/// Which bytes of `v` are in the set that [[nibbles]] made `lo` and `hi` of.
+@inline(always)
+pub fn members(lo: simd<u8, 32>, hi: simd<u8, 32>, v: simd<u8, 32>) -> u32 { bits_of(sift(lo, hi, v)) }
 
 /// Which bytes of `d[at..at + STRIDE]` pass, if there is just one set.
 @inline(always)

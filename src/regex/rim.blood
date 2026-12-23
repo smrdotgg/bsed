@@ -1,0 +1,219 @@
+/// Patterns about how lines start and end, as in `s/ *$//`, `/^#/d` or `/^$/d`. One look at 64 bytes
+/// tells which lines there are any of interest, and nothing else has to be done about the others.
+namespace bsed.rim
+
+@derive(Copy, Eq)
+pub enum Side { Start, End, Both }
+
+/// `^x*`, `x*$` or `^x*$`, where `x` is a byte of a set.
+@derive(Copy)
+pub struct Rim {
+    side: Side
+    set: [u64; 4]
+    lo: simd<u8, 32>
+    hi: simd<u8, 32>
+    /// It needs one of them at least, or takes no more than one.
+    some: bool
+    once: bool
+}
+
+/// How many bytes are looked at together.
+const STRIDE: u64 = 64
+const HALF: u64 = 32
+
+/// None if the set is too much of a mixture.
+pub fn Rim.new(side: Side, set: [u64; 4], some: bool, once: bool) -> Option<Rim> {
+    let (lo, hi, kinds) = bsed.hunt.nibbles(set)
+    if kinds > 8 { return .None }
+    .Some(Rim { side, set, lo: std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(lo)), hi: std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(hi)), some, once })
+}
+
+/// Whether there are lines that it doesn't match.
+pub fn Rim.is_picky(r: Rim) -> bool { r.some || r.side == .Both }
+
+/// Whether a match is more than a line's end.
+pub fn Rim.is_loose(r: Rim) -> bool { r.side != .Both }
+
+@inline(always)
+priv fn Rim.has(r: Rim, b: u8) -> bool { r.set[(b >> 6).to_u64()] >> (b & 63) & 1 == 1 }
+
+/// Up to where whole lines can be dealt with in whole blocks.
+priv fn limit_of(d: [u8], from: u64, to: u64, delim: u8) -> u64 {
+    match std.bytes.rfind_byte(d[from..from + (to - from) / STRIDE * STRIDE], delim) {
+        .Some(at) => from + at + 1
+        .None => from
+    }
+}
+
+/// Adds the lines `d[from..to]` with the first `n` bytes of `words` in place of what matches. Says up
+/// to where it got, which is where a line starts. Up to `copied`, everything is in `out`.
+pub fn Rim.trim(r: Rim, d: [u8], from: u64, to: u64, delim: u8, words: simd<u8, 32>, n: u64, mut copied: u64, mut out: bsed.page.Page) -> u64 requires from <= to && to <= d.len() {
+    if r.side == .Start { r.trim_as(true, d, from, to, delim, words, n, mut copied, mut out) } else { r.trim_as(false, d, from, to, delim, words, n, mut copied, mut out) }
+}
+
+/// The same with an `ahead` that the compiler knows: whether it's about how lines start.
+@inline(always) @overflow(wrap)
+priv fn Rim.trim_as(r: Rim, ahead: bool, d: [u8], from: u64, to: u64, delim: u8, words: simd<u8, 32>, n: u64, mut copied: u64, mut out: bsed.page.Page) -> u64 {
+    let limit = limit_of(d, from, to, delim)
+    if limit == from { return from }
+    let all = d[from..from + (to - from) / STRIDE * STRIDE]
+    if all.len() < STRIDE { return from }
+    let last = all.len() - STRIDE
+    let end = std.simd.u8x32.splat(delim)
+    let lo = r.lo
+    let hi = r.hi
+    let every = !r.some && n > 0
+    // Nothing gets longer except by the words.
+    let room = limit - copied + (if n > 0 { std.bytes.count_byte(d[from..limit], delim) * n } else { 0 }) + 2 * HALF
+    out.reserve(room)
+    let first = out.len
+    let o = out.d.slice_mut(first, first + room)
+    let w: u64 = 0
+    let j: u64 = 0
+    // Whether a line starts with the next byte, and whether the last one was in the set.
+    let fresh: u64 = 1
+    let tail: u64 = 0
+    while j <= last {
+        let a = std.simd.u8x32.load(all, j)
+        let b = std.simd.u8x32.load(all, j + HALF)
+        let ends = (a == end).bitmask().to_u64() | (b == end).bitmask().to_u64() << 32
+        let own = bsed.hunt.members(lo, hi, a).to_u64() | bsed.hunt.members(lo, hi, b).to_u64() << 32
+        let base = from + j
+        j += STRIDE
+        let near = if ahead { own } else { own << 1 | tail }
+        let hits = if ahead { ends << 1 | fresh } else { ends }
+        fresh = ends >> 63
+        tail = own >> 63
+        if !every { hits &= near }
+        while hits != 0 {
+            let k = hits.trailing_zeros()
+            hits &= hits - 1
+            let p = base + k
+            if p >= limit { break }
+            let start = p
+            let stop = p
+            if near >> k & 1 == 0 {} else if ahead {
+                let rest = ~own >> k
+                stop = if r.once { p + 1 } else if rest != 0 { p + rest.trailing_zeros() } else { r.skip(d, base + STRIDE, to) }
+            } else {
+                let rest = ~own & ((1u64 << k) - 1)
+                start = if r.once { p - 1 } else if rest != 0 { base + 64 - rest.leading_zeros() } else { r.skip_back(d, from, base) }
+            }
+            bsed.page.put(d, copied, start, mut o, w)
+            w += start - copied
+            if n > 0 {
+                std.simd.u8x32.store_slice(words, mut o, w)
+                w += n
+            }
+            copied = stop
+        }
+    }
+    out.len = first + w
+    limit
+}
+
+@inline(never)
+priv fn Rim.skip(r: Rim, d: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to && r.has(d[i]) { i += 1 }
+    i
+}
+
+@inline(never)
+priv fn Rim.skip_back(r: Rim, d: [u8], from: u64, to: u64) -> u64 {
+    let i = to
+    while i > from && r.has(d[i - 1]) { i -= 1 }
+    i
+}
+
+/// Adds those of the lines `d[from..to]` to `out` that match, or the others if it's not to `keep` them.
+/// Says up to where it got, which is where a line starts. Up to `copied`, everything that has to be is
+/// in `out`: if that's still `from`, all lines stay.
+pub fn Rim.pick(r: Rim, keep: bool, d: [u8], from: u64, to: u64, delim: u8, mut copied: u64, mut out: bsed.page.Page) -> u64 requires from <= to && to <= d.len() {
+    match r.side {
+        .Start => r.pick_as(.Start, false, keep, d, from, to, delim, mut copied, mut out)
+        .End => r.pick_as(.End, false, keep, d, from, to, delim, mut copied, mut out)
+        .Both => if r.set == [0; 4] { r.pick_as(.Both, true, keep, d, from, to, delim, mut copied, mut out) } else { r.pick_as(.Both, false, keep, d, from, to, delim, mut copied, mut out) }
+    }
+}
+
+/// The same with a side that the compiler knows, and whether the set is empty.
+@inline(always) @overflow(wrap)
+priv fn Rim.pick_as(r: Rim, side: Side, bare: bool, keep: bool, d: [u8], from: u64, to: u64, delim: u8, mut copied: u64, mut out: bsed.page.Page) -> u64 {
+    let limit = limit_of(d, from, to, delim)
+    if limit == from { return from }
+    let all = d[from..from + (to - from) / STRIDE * STRIDE]
+    if all.len() < STRIDE { return from }
+    let last = all.len() - STRIDE
+    let end = std.simd.u8x32.splat(delim)
+    let lo = r.lo
+    let hi = r.hi
+    let some = r.some
+    let j: u64 = 0
+    let fresh: u64 = 1
+    let tail: u64 = 0
+    // Where the line starts that the next block is in, and whether it's only bytes of the set so far.
+    let line = from
+    let pure = true
+    // The last lines that match.
+    let kept = from
+    let kept_to = from
+    while j <= last {
+        let a = std.simd.u8x32.load(all, j)
+        let b = std.simd.u8x32.load(all, j + HALF)
+        let ends = (a == end).bitmask().to_u64() | (b == end).bitmask().to_u64() << 32
+        let own = if bare { 0 } else { bsed.hunt.members(lo, hi, a).to_u64() | bsed.hunt.members(lo, hi, b).to_u64() << 32 }
+        let base = from + j
+        j += STRIDE
+        let starts = ends << 1 | fresh
+        let after = own << 1 | tail
+        fresh = ends >> 63
+        tail = own >> 63
+        let hits = match side {
+            .Start => starts & own
+            .End => ends & after
+            .Both => ends & (if bare { starts } else if some { after & ~starts } else { after | starts })
+        }
+        while hits != 0 {
+            let k = hits.trailing_zeros()
+            hits &= hits - 1
+            let p = base + k
+            if p >= limit { break }
+            let start = p
+            let stop = p + 1
+            if side == .Start {
+                let rest = ends >> k
+                stop = if rest != 0 { p + rest.trailing_zeros() + 1 } else { std.bytes.find_byte(d, base + STRIDE, to, delim) + 1 }
+            } else {
+                let before = ends & ((1u64 << k) - 1)
+                let first = 64 - before.leading_zeros()
+                start = if before != 0 { base + first } else { line }
+                if side == .Both && !bare {
+                    let others = ~own & ((1u64 << k) - 1)
+                    if if before != 0 { others >> first != 0 && first < 64 } else { others != 0 || !pure } { continue }
+                }
+            }
+            if !keep {
+                out.push(d, copied, start)
+                copied = stop
+            } else {
+                if start != kept_to {
+                    out.push(d, kept, kept_to)
+                    kept = start
+                }
+                kept_to = stop
+            }
+        }
+        if side == .Start { continue }
+        if ends != 0 {
+            let first = 64 - ends.leading_zeros()
+            line = base + first
+            if !bare { pure = first == 64 || ~own >> first == 0 }
+        } else if !bare && ~own != 0 { pure = false }
+    }
+    if keep {
+        out.push(d, kept, kept_to)
+        copied = limit
+    }
+    limit
+}

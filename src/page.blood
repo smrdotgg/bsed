@@ -20,7 +20,11 @@ pub fn Page.sized(n: u64) -> Page { Page { d: std.bytes.Bytes.new(), len: 0, fir
 pub fn Page.view(p: Page) -> [u8] { p.d.view_range(0, p.len) }
 
 @cold
-priv fn Page.grow(mut p: Page, more: u64) { p.d.resize(std.num.max(std.num.max(2 * p.d.len(), p.first), p.len + more + 4 * STEP), 0) }
+priv fn Page.grow(mut p: Page, more: u64) {
+    let n = std.num.max(std.num.max(2 * p.d.len(), p.first), p.len + more + 4 * STEP)
+    // New memory is zero already, and only what gets used of it costs anything.
+    if p.len == 0 { p.d = std.bytes.Bytes.zeroed(n) } else { p.d.resize(n, 0) }
+}
 
 /// Makes room for `n` more bytes, and for [[bsed.input.PAD]] after them.
 @inline
@@ -35,7 +39,7 @@ pub fn Page.push(mut p: Page, d: [u8], from: u64, to: u64) requires from <= to &
         let v = std.simd.u8x32.load_slice(d, from)
         let o = p.d.slice_mut(p.len, p.len + STEP)
         std.simd.u8x32.store_slice(v, mut o, 0)
-    } else { p.d.copy_from_slice(p.len, d, from, n) }
+    } else if n <= 4 * STEP && from + n + STEP <= d.len() { put_blocks(d[from..from + n + STEP], mut p.d.slice_mut(p.len, p.len + n + STEP)) } else { p.d.copy_from_slice(p.len, d, from, n) }
     p.len += n
 }
 
@@ -44,4 +48,25 @@ pub fn Page.push_byte(mut p: Page, b: u8) {
     p.reserve(1)
     p.d.set(p.len, b)
     p.len += 1
+}
+
+/// Copies all but the last [[STEP]] bytes of `d` to `o`, and maybe some of those.
+@inline(always) @overflow(wrap)
+priv fn put_blocks(d: [u8], mut o: [u8]) {
+    if d.len() < STEP || o.len() != d.len() { return }
+    let end = d.len() - STEP
+    let i: u64 = 0
+    while i < end {
+        std.simd.u8x32.store(std.simd.u8x32.load(d, i), mut o, i)
+        i += STEP
+    }
+}
+
+/// Copies `d[from..to]` to `o` from `at` on, where there has to be room for [[STEP]] bytes more.
+@inline(always) @overflow(wrap)
+pub fn put(d: [u8], from: u64, to: u64, mut o: [u8], at: u64) {
+    let n = to - from
+    if n <= 8 * STEP && to + STEP <= d.len() { put_blocks(d[from..to + STEP], mut o[at..at + n + STEP]) } else {
+        let _ = std.slice.copy_bytes(mut o[at..at + n], d[from..to])
+    }
 }

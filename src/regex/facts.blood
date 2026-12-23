@@ -3,9 +3,9 @@ namespace bsed.facts
 
 pub struct Facts {
     /// The only text it matches.
-    pub literal: Option<Vec<u8>>
+    pub literal: Option<bsed.hunt.Text>
     /// A text that is in every match.
-    pub need: Option<Vec<u8>>
+    pub need: Option<bsed.hunt.Text>
     /// It can match nothing.
     pub empty: bool
     /// Matches start only where lines do, or end only where they do.
@@ -73,11 +73,11 @@ pub fn gather(p: bsed.syntax.Pattern, n: bsed.nfa.Nfa) -> Facts {
     f.twins = twins_of(p)
     f.tie(p)
     if !p.has_stray {
-        let s = Search { best: [], odds: std.u64.MAX, run: [], plain: true }
+        let s = Search { best: bsed.hunt.Text { bytes: [], loose: [] }, odds: std.u64.MAX, run: bsed.hunt.Text { bytes: [], loose: [] }, plain: true }
         s.visit(p, p.root, true)
         s.cut()
-        if s.plain && !s.best.is_empty() { f.literal = .Some(s.best.clone()) }
-        if !s.best.is_empty() { f.need = .Some(s.best) }
+        if s.plain && !s.best.bytes.is_empty() { f.literal = .Some(s.best.clone()) }
+        if !s.best.bytes.is_empty() { f.need = .Some(s.best) }
     }
     f
 }
@@ -201,6 +201,44 @@ pub fn is_bare_start(p: bsed.syntax.Pattern) -> bool { p.nodes[p.root.to_u64()].
 
 pub fn is_bare_end(p: bsed.syntax.Pattern) -> bool { p.nodes[p.root.to_u64()].kind == .Assert && is_end(p.nodes[p.root.to_u64()].a) }
 
+/// A pattern that is `^x*`, `x*$` or `^x*$`: the bytes `x` can be, whether there has to be `some`, and
+/// whether there can only be one.
+pub struct Edge { pub side: bsed.rim.Side, pub set: [u64; 4], pub some: bool, pub once: bool }
+
+pub fn edge_of(p: bsed.syntax.Pattern) -> Option<Edge> {
+    let n = p.nodes[p.root.to_u64()]
+    if n.kind != .Cat || n.kids.len() < 2 { return .None }
+    let first = p.nodes[n.kids[0].to_u64()]
+    let last = p.nodes[n.kids[n.kids.len() - 1].to_u64()]
+    let starts = first.kind == .Assert && is_start(first.a)
+    let ends = last.kind == .Assert && is_end(last.a)
+    if !starts && !ends { return .None }
+    let e = Edge { side: if !ends { .Start } else if !starts { .End } else { .Both }, set: [0; 4], some: false, once: false }
+    let from: u64 = if starts { 1 } else { 0 }
+    let to = n.kids.len() - (if ends { 1 } else { 0 })
+    if from == to { return .Some(e) }
+    if to - from > 2 { return .None }
+    let x = n.kids[from]
+    let r = p.nodes[n.kids[to - 1].to_u64()]
+    let repeats = r.kind == .Repeat && r.b == bsed.syntax.FOREVER && r.a <= 1
+    if to - from == 2 {
+        // As in `  *$`.
+        let .Some(one) = chars_of(p, x) else { return .None }
+        if !repeats || r.a != 0 { return .None }
+        let .Some(more) = chars_of(p, r.kids[0]) else { return .None }
+        if one.wide || more.wide || one.bytes != more.bytes { return .None }
+        e.set = one.bytes
+        e.some = true
+        return .Some(e)
+    }
+    let .Some(c) = chars_of(p, if repeats { r.kids[0] } else { x }) else { return .None }
+    if c.wide || !repeats && e.side == .Both { return .None }
+    e.set = c.bytes
+    e.some = !repeats || r.a == 1
+    e.once = !repeats
+    .Some(e)
+}
+
 /// Whether the first group is the whole match: there's nothing else but conditions.
 pub fn is_grouped(p: bsed.syntax.Pattern) -> bool {
     let n = p.nodes[p.root.to_u64()]
@@ -253,30 +291,42 @@ priv fn leader_of(p: bsed.syntax.Pattern, x: u32) -> Option<Chars> {
 
 /// Looks for texts that have to be there.
 priv struct Search {
-    best: Vec<u8>
+    best: bsed.hunt.Text
     odds: u64
     /// What comes right before the current element, for certain.
-    run: Vec<u8>
+    run: bsed.hunt.Text
     /// There has been nothing but bytes.
     plain: bool
 }
 
 /// Ends the current run.
 priv fn Search.cut(mut s: Search) {
-    if s.run.is_empty() { return }
+    if s.run.bytes.is_empty() { return }
     let odds = bsed.hunt.Needle.new(s.run).odds
     if odds < s.odds {
         s.odds = odds
         s.best = s.run.clone()
     }
-    s.run.clear()
+    s.run.bytes.clear()
+    s.run.loose.clear()
+}
+
+priv fn Search.take(mut s: Search, b: u8, loose: u8) {
+    s.run.bytes.push(b)
+    s.run.loose.push(loose)
 }
 
 priv fn Search.visit(mut s: Search, p: bsed.syntax.Pattern, x: u32, once: bool) {
     let n = p.nodes[x.to_u64()]
     match n.kind {
         .Empty => {}
-        .Byte => s.run.push(n.a.to_u8())
+        .Byte => s.take(n.a.to_u8(), 0)
+        .Set => {
+            if letter_of(p.sets[n.a.to_u64()]) is .Some(b) { s.take(b, CASE) } else {
+                s.plain = false
+                s.cut()
+            }
+        }
         .Cat => for k in n.kids { s.visit(p, k, once) }
         .Group => s.visit(p, n.kids[0], once)
         .Assert => s.plain = false
@@ -293,6 +343,18 @@ priv fn Search.visit(mut s: Search, p: bsed.syntax.Pattern, x: u32, once: bool) 
             s.cut()
         }
     }
+}
+
+/// The bit that small letters have and capitals don't.
+const CASE: u8 = 0x20
+
+/// The small letter if the set is one in both cases.
+priv fn letter_of(s: bsed.charset.Set) -> Option<u8> {
+    let x = s.bytes[1]
+    let low = x & 0xFFFFFFFF
+    if s.wide || s.bytes[0] | s.bytes[2] | s.bytes[3] != 0 || low == 0 || low & (low - 1) != 0 || x >> 32 != low { return .None }
+    let b = (64 + low.trailing_zeros()).to_u8() | CASE
+    if b >= 'a' && b <= 'z' { .Some(b) } else { .None }
 }
 
 /// Whether the end can be reached without taking anything, given that every condition holds.

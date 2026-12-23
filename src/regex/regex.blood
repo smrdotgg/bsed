@@ -109,6 +109,8 @@ pub struct Regex {
     twins: Option<bsed.facts.Twins>
     /// It matches at one place of every line and takes nothing.
     pub place: Option<bsed.bulk.Place>
+    /// It's about how a line starts or ends, and nothing else.
+    pub rim: Option<bsed.rim.Rim>
     grouped: bool
     ties: Vec<bsed.facts.Tie>
     is_narrow: bool
@@ -172,7 +174,7 @@ pub fn Regex.new(d: [u8], o: Options, l: bsed.locale.Locale) -> Regex needs { bs
             known.push(b)
         }
     }
-    let prefix = if known.len() > 1 { bsed.hunt.Needle.new(known) } else { bsed.hunt.Needle.none() }
+    let prefix = if known.len() > 1 { bsed.hunt.Needle.new(bsed.hunt.Text { bytes: known, loose: Vec.filled(known.len(), 0) }) } else { bsed.hunt.Needle.none() }
     if prefix.odds > sieve.odds { prefix = bsed.hunt.Needle.none() }
     let leader: [u64; 4] = [0; 4]
     if f.leader is .Some(x) { leader = x.bytes }
@@ -211,8 +213,13 @@ pub fn Regex.new(d: [u8], o: Options, l: bsed.locale.Locale) -> Regex needs { bs
         }
     }
     let place: Option<bsed.bulk.Place> = if o.multiline { .None } else if bsed.facts.is_bare_start(p) { .Some(.Start) } else if bsed.facts.is_bare_end(p) { .Some(.End) } else { .None }
+    let rim: Option<bsed.rim.Rim> = .None
+    if !o.multiline && !slow && bsed.facts.edge_of(p) is .Some(e) {
+        e.set[(o.delim >> 6).to_u64()] &= ~edge[(o.delim >> 6).to_u64()]
+        rim = bsed.rim.Rim.new(e.side, e.set, e.some, e.once)
+    }
     let r = Regex {
-        place,
+        place, rim,
         gate, keys, ties: f.ties.clone(), is_narrow: f.is_narrow && l.encoding == .Utf8,
         run, many: f.many, is_wide, spot, is_ascii, twins: if o.fold || o.multiline || p.has_stray || l.encoding == .Multi { .None } else { f.twins }, leader, grouped: bsed.facts.is_grouped(p),
         n, l, fold: o.fold, delim: o.delim, groups: p.groups, wordy: p.has_words, has_back: slow, has_stray: p.has_stray,
@@ -283,14 +290,24 @@ pub fn Regex.end_of_bulk(r: Regex, d: [u8], from: u64, to: u64) -> u64 { if r.is
 
 /// The only text it matches, if there is just one.
 pub fn Regex.fixed(r: Regex) -> Option<Vec<u8>> {
-    if r.way == .Literal { .Some(r.literal.text.clone()) } else { .None }
+    if r.way == .Literal && !r.literal.is_loose { .Some(r.literal.text.clone()) } else { .None }
 }
 
-/// For a pattern that only matches one text: does what [[bsed.hunt.Needle.replace]] does.
+/// For a pattern that only matches one text: does what [[bsed.hunt.Needle.cover]] does.
+pub fn Regex.cover(r: Regex, words: simd<u8, 32>, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) -> u64 requires from <= to && to <= d.len() { r.literal.cover(words, d, from, to, mut out) }
+
+/// The same with [[bsed.hunt.Needle.replace]].
 pub fn Regex.replace(r: Regex, words: simd<u8, 32>, n: u64, every: bool, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) -> u64 requires from <= to && to <= d.len() { r.literal.replace(words, n, every, r.delim, d, from, to, mut out) }
 
+/// The same with [[bsed.hunt.Needle.sift]].
+pub fn Regex.sift(r: Regex, keep: bool, d: [u8], from: u64, stop: u64, to: u64, mut hits: u64, mut out: bsed.page.Page) -> u64 requires from <= stop && stop <= to && to <= d.len() { r.literal.sift(keep, r.delim, d, from, stop, to, mut hits, mut out) }
+
+/// Whether it only matches one text, and how long that is.
 @inline
 pub fn Regex.is_fixed(r: Regex) -> bool { r.way == .Literal }
+
+@inline
+pub fn Regex.fixed_len(r: Regex) -> u64 { r.literal.text.len() }
 
 /// Forgets what is known about the text that was searched last.
 @inline(always)

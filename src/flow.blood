@@ -352,6 +352,11 @@ pub fn run(mut stages: Vec<Stage>, mut rx: Vec<bsed.regex.Regex>, mut ranges: Ve
 /// So many bytes of lines are worth getting ready for.
 const MANY: u64 = 256
 
+/// If lines to pick are no further apart than this, it's worth looking for the ends of all others, and
+/// for that many bytes before asking again.
+const CLOSE: u64 = 4096
+const SPELL: u64 = 1 << 14
+
 /// Does its part on the lines `d[from..to]`. False if they stay as they are.
 priv fn Stage.work(mut s: Stage, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, mut t: Tools, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) -> bool needs { bsed.locale.C } {
     let p = Picker.new(from, to)
@@ -362,6 +367,16 @@ priv fn Stage.work(mut s: Stage, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<
     // Everything before is in `out` in its new form.
     let copied = from
     let changed = s.act == .Keep || s.show == .Changed
+    let picks = (s.act == .Cut || s.act == .Keep) && s.guard < NONE && !s.is_range
+    if picks && to - from >= MANY && rx[s.guard.to_u64()].rim is .Some(x) && x.is_picky() {
+        p.at = x.pick((s.act == .Keep) != s.negated, d, from, to, t.delim, mut copied, mut out)
+        if s.act == .Keep {
+            out.push(d, copied, p.at)
+            copied = p.at
+        } else if copied > from { changed = true }
+    }
+    let sifts = picks && rx[s.guard.to_u64()].is_fixed()
+    let before = p.at
     while p.next(s, mut rx, mut ranges, mut t, d, mut r) {
         match s.act {
             .Edit => if edit(mut rx[s.regex.to_u64()], mut t, s.which, s.show, d, r.from, r.to, mut copied, mut out) { changed = true }
@@ -431,6 +446,19 @@ priv fn Stage.work(mut s: Stage, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<
                     at = end
                 }
             }
+        }
+        if !sifts { continue }
+        // How many bytes of other lines there were.
+        let gap = if s.negated { r.to - r.from } else { r.from - before }
+        before = p.at
+        while gap < CLOSE && before < to {
+            if s.act == .Cut { out.push(d, copied, before) }
+            let hits: u64 = 0
+            p.at = rx[s.guard.to_u64()].sift((s.act == .Keep) != s.negated, d, before, std.num.min(before + SPELL, to), to, mut hits, mut out)
+            copied = p.at
+            if hits < SPELL / CLOSE { gap = CLOSE }
+            if p.at == before { break }
+            before = p.at
         }
     }
     if !changed { return false }
@@ -568,6 +596,14 @@ priv fn edit(mut r: bsed.regex.Regex, mut t: Tools, which: u64, show: Show, d: [
         }
         return true
     }
+    if r.rim is .Some(x) && number <= 1 && show == .All && t.fillings[which].constant && t.fillings[which].len <= STEP && to - from >= MANY && x.is_loose() {
+        let had = copied + out.len
+        let n = t.fillings[which].len
+        at = x.trim(d, from, to, t.delim, std.simd.u8x32.load_slice(t.fillings[which].text.view_of(), 0), n, mut copied, mut out)
+        any = copied + out.len > had
+        if at < to && edit_simply(mut r, t, which, d, at, to, mut copied, mut out) { any = true }
+        return any
+    }
     if number > 1 || show != .All {
         while at < to && r.next(d, at, to, mut c, mut m) {
             let end = bsed.regex.line_end(d, m.to, to, t.delim)
@@ -594,7 +630,9 @@ priv fn edit_text(mut r: bsed.regex.Regex, t: Tools, which: u64, d: [u8], from: 
     while at < to && r.next(d, at, to, mut c, mut m) {
         any = true
         out.push(d, copied, m.from)
-        at = r.replace(words, n, every, d, m.from, to, mut out)
+        at = m.from
+        if every && n == r.fixed_len() { at = r.cover(words, d, m.from, to, mut out) }
+        if at == m.from { at = r.replace(words, n, every, d, m.from, to, mut out) }
         copied = at
         if at == m.from {
             at = bsed.regex.line_end(d, at, to, t.delim)
@@ -667,16 +705,6 @@ const LOT: u64 = 1 << 16
 /// The most bytes that are copied together, needed or not.
 const STEP: u64 = 32
 
-/// Copies `d[from..to]` to offset `at` of `out`, where there has to be room for [[STEP]] bytes more.
-@inline(always) @overflow(wrap)
-priv fn copy(d: [u8], from: u64, to: u64, mut out: [u8], at: u64) {
-    if to - from <= STEP && from + STEP <= d.len() {
-        std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(d, from), mut out, at)
-    } else {
-        let _ = std.slice.copy_bytes(mut out[at..at + (to - from)], d[from..to])
-    }
-}
-
 /// The same for a replacement that never changes.
 @overflow(wrap)
 priv fn edit_simply(mut r: bsed.regex.Regex, t: Tools, which: u64, d: [u8], from: u64, to: u64, mut copied: u64, mut out: bsed.page.Page) -> bool needs { bsed.locale.C } {
@@ -713,9 +741,9 @@ priv fn edit_simply(mut r: bsed.regex.Regex, t: Tools, which: u64, d: [u8], from
                     break
                 }
                 any = true
-                copy(d, done, m.from, mut o, k)
+                bsed.page.put(d, done, m.from, mut o, k)
                 k += gap
-                if n <= STEP { std.simd.u8x32.store_slice(short, mut o, k) } else { copy(text, 0, n, mut o, k) }
+                if n <= STEP { std.simd.u8x32.store_slice(short, mut o, k) } else { bsed.page.put(text, 0, n, mut o, k) }
                 k += n
                 done = m.to
                 last = m.to
