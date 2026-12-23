@@ -1,0 +1,50 @@
+/// Messages for things that go wrong.
+namespace bsed.fault
+
+/// The script or the command line makes no sense.
+pub const USAGE: u8 = 1
+/// An input can't be read. The others still are.
+pub const INPUT: u8 = 2
+/// Something the system refused to do.
+pub const PANIC: u8 = 4
+
+/// Why the run ends early.
+pub struct Fault {
+    text: std.bytes.Bytes
+    pub code: u8
+    /// Whether the usage follows.
+    pub usage: bool
+}
+
+pub fn Fault.new(text: str, code: u8) -> Fault { Fault.about(text, "", "", code) }
+
+/// A message with a name in it, which can be any bytes.
+pub fn Fault.about(before: str, name: [u8], after: str, code: u8) -> Fault {
+    let t = std.bytes.Bytes.new()
+    t.push_str(before)
+    t.push_bytes(name)
+    t.push_str(after)
+    Fault { text: move t, code, usage: false }
+}
+
+/// The same for something that the system refused to do.
+pub fn Fault.io(before: str, name: [u8], after: str, e: std.os.Errno) -> Fault needs { bsed.locale.C } {
+    Fault.about(before, name, "$after: ${bsed.locale.describe(e.code)}", PANIC)
+}
+
+pub fn Fault.with_usage(move f: Fault) -> Fault {
+    f.usage = true
+    f
+}
+
+/// Writes the message, after the name that the program goes by.
+pub fn Fault.print(f: Fault, program: [u8]) needs { std.os.Libc } {
+    let t = std.bytes.Bytes.new()
+    if !f.text.is_empty() {
+        t.push_bytes(program)
+        t.push_str(": ")
+        t.push_bytes(f.text.view_of())
+        t.push_byte('\n')
+    }
+    std.os.write_stderr(t.view_of())
+}

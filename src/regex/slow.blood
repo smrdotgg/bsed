@@ -1,0 +1,191 @@
+/// A matcher that tries one way after another. It takes everything, including what automata can't:
+/// groups that have to match again, and words with letters beyond ASCII.
+namespace bsed.slow
+
+pub struct Slow {
+    /// Ways left to try: a state, a position, and how much of `saved` goes with it.
+    ways: Vec<Way>
+    saved: Vec<u64>
+    /// A bit for each state and position tried, when going there again can't help.
+    tried: Vec<u64>
+    /// States passed since something was last taken.
+    via: Vec<u32>
+    kept: Vec<u64>
+}
+
+@derive(Copy)
+priv struct Way { state: u32, at: u64, saved: u64, via: u64 }
+
+pub fn Slow.new() -> Slow { Slow { ways: [], saved: [], tried: [], via: [], kept: [] } }
+
+/// What comes before position `i`.
+pub fn side_before(l: bsed.locale.Locale, newline: u8, d: [u8], lo: u64, i: u64) -> bsed.nfa.Side needs { bsed.locale.C } {
+    if i == lo { return .Edge }
+    let at = i - 1
+    if l.encoding == .Utf8 { while at > lo && i - at < 4 && d[at] >= 0x80 && d[at] < 0xC0 { at -= 1 } }
+    let c = l.char_at(d, at, i)
+    if at + c.len != i { return .Other }
+    side_of(l, newline, c.code)
+}
+
+/// What comes after position `i`.
+pub fn side_after(l: bsed.locale.Locale, newline: u8, d: [u8], i: u64, hi: u64) -> bsed.nfa.Side needs { bsed.locale.C } {
+    if i >= hi { .Edge } else { side_of(l, newline, l.char_at(d, i, hi).code) }
+}
+
+priv fn side_of(l: bsed.locale.Locale, newline: u8, c: u32) -> bsed.nfa.Side needs { bsed.locale.C } {
+    if c == newline.to_u32() { .Newline } else if c != bsed.locale.NONE && l.is_word(c) { .Word } else { .Other }
+}
+
+/// Finds the first and longest match in `d[lo..hi]` that starts at `from` or later. True if there is
+/// one, which `groups` then tells about.
+pub fn Slow.find(mut m: Slow, n: bsed.nfa.Nfa, l: bsed.locale.Locale, fold: bool, d: [u8], lo: u64, hi: u64, from: u64, has_back: bool, mut groups: Vec<u64>) -> bool needs { bsed.locale.C } {
+    let at = from
+    loop {
+        let end = m.run(n, l, fold, d, lo, hi, at, .None, has_back, mut groups)
+        if end != bsed.auto.NOWHERE {
+            let _ = m.run(n, l, fold, d, lo, hi, at, .Some(end), has_back, mut groups)
+            return true
+        }
+        if at >= hi { return false }
+        at += l.char_at(d, at, hi).len
+    }
+}
+
+/// Tries every way from `from`. Without `want`, returns the farthest end. With it, stops at the
+/// first way that ends there and leaves its groups.
+priv fn Slow.run(mut m: Slow, n: bsed.nfa.Nfa, l: bsed.locale.Locale, fold: bool, d: [u8], lo: u64, hi: u64, from: u64, want: Option<u64>, has_back: bool, mut groups: Vec<u64>) -> u64 needs { bsed.locale.C } {
+    let best = bsed.auto.NOWHERE
+    let count = n.states.len()
+    m.ways.clear()
+    m.saved.clear()
+    m.via.clear()
+    m.kept.clear()
+    for g in mut groups { g = bsed.auto.NOWHERE }
+    for g in groups { m.kept.push(g) }
+    if !has_back {
+        m.tried.clear()
+        let words = ((hi - from + 1) * count + 63) / 64
+        while m.tried.len() < words { m.tried.push(0) }
+    }
+    let x = n.start
+    let i = from
+    loop {
+        let alive = true
+        let again = false
+        if n.has_rounds {
+            again = m.via.contains(x)
+            if !again { m.via.push(x) }
+        }
+        if !has_back && !again {
+            let bit = (i - from) * count + x.to_u64()
+            if m.tried[bit / 64] >> (bit % 64) & 1 == 1 { alive = false }
+            m.tried[bit / 64] |= 1u64 << (bit % 64)
+        }
+        if alive {
+            let s = n.states[x.to_u64()]
+            match s.op {
+                .Match => {
+                    if want is .Some(e) {
+                        if i == e {
+                            groups[0] = from
+                            groups[1] = i
+                            return i
+                        }
+                    } else if best == bsed.auto.NOWHERE || i > best {
+                        best = i
+                        // Nothing ends later than the text.
+                        if i == hi { return best }
+                    }
+                    alive = false
+                }
+                // Having gone the first way without taking anything, it goes the second.
+                .Split => if n.has_rounds && m.via.contains(s.next) { x = s.alt } else {
+                    m.save(s.alt, i, groups)
+                    x = s.next
+                }
+                .Open => {
+                    let g = s.arg.to_u64() * 2
+                    groups[g] = i
+                    groups[g + 1] = bsed.auto.NOWHERE
+                    x = s.next
+                }
+                .Close | .CloseMaybe => {
+                    // What a back reference has to match again is what the last round took, even if nothing.
+                    bsed.track.close(if has_back { .Close } else { s.op }, s.arg.to_u64() * 2, i, mut groups, mut m.kept)
+                    x = s.next
+                }
+                .Assert => {
+                    let before = side_before(l, n.newline, d, lo, i)
+                    if i == from { before = n.outside(before) }
+                    if bsed.nfa.holds(s.arg, before, side_after(l, n.newline, d, i, hi), n.multiline) { x = s.next } else { alive = false }
+                }
+                .Byte => {
+                    if i < hi && s.arg == d[i] {
+                        i += 1
+                        x = s.next
+                        m.via.clear()
+                    } else { alive = false }
+                }
+                .Set => {
+                    alive = false
+                    if i < hi {
+                        let c = l.char_at(d, i, hi)
+                        let set = n.sets[s.arg.to_u64()].has_byte(d[i]) && c.len == 1
+                        if set || (c.len > 1 && c.code != bsed.locale.NONE && n.sets[s.arg.to_u64()].wide && n.sets[s.arg.to_u64()].has(l, c.code)) {
+                            i += c.len
+                            x = s.next
+                            alive = true
+                            m.via.clear()
+                        }
+                    }
+                }
+                .Back => {
+                    let g = s.arg.to_u64() * 2
+                    let a = groups[g]
+                    let b = groups[g + 1]
+                    alive = false
+                    if a != bsed.auto.NOWHERE && b != bsed.auto.NOWHERE {
+                        let len = b - a
+                        if len <= hi - i && is_same(l, fold, d[a..b], d[i..i + len]) {
+                            alive = true
+                            i += len
+                            x = s.next
+                            if len > 0 { m.via.clear() }
+                        }
+                    }
+                }
+            }
+        }
+        if alive { continue }
+        let .Some(w) = m.ways.try_pop() else { return best }
+        x = w.state
+        i = w.at
+        m.via.clear()
+        let at = w.saved
+        for k in 0..groups.len() { groups[k] = m.saved[at + k] }
+        for k in 0..groups.len() { m.kept[k] = m.saved[at + groups.len() + k] }
+        for k in 0..w.via { m.via.push(m.saved[at + 2 * groups.len() + k].to_u32()) }
+        m.saved.truncate(at)
+    }
+}
+
+priv fn Slow.save(mut m: Slow, state: u32, at: u64, groups: Vec<u64>) {
+    m.ways.push(Way { state, at, saved: m.saved.len(), via: m.via.len() })
+    for g in groups { m.saved.push(g) }
+    for g in m.kept { m.saved.push(g) }
+    for v in m.via { m.saved.push(v.to_u64()) }
+}
+
+priv fn is_same(l: bsed.locale.Locale, fold: bool, a: [u8], b: [u8]) -> bool needs { bsed.locale.C } {
+    if std.bytes.eq(a, b) { return true }
+    if !fold { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        let x = l.char_at(a, i, a.len())
+        let y = l.char_at(b, i, b.len())
+        if x.len != y.len || (x.code == bsed.locale.NONE) != (y.code == bsed.locale.NONE) || (x.code == bsed.locale.NONE && a[i] != b[i]) || l.upper(x.code) != l.upper(y.code) { return false }
+        i += x.len
+    }
+    true
+}

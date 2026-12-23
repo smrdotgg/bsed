@@ -1,0 +1,222 @@
+/// What the C library knows about the current locale.
+namespace bsed.locale
+
+pub shareable extern service C {
+    fn setlocale(category: i32, name: Option<std.ffi.CStr>) -> Option<std.ffi.CStr> = "setlocale";
+    fn nl_langinfo(item: i32) -> Option<std.ffi.CStr> = "nl_langinfo";
+    fn strerror(code: i32) -> Option<std.ffi.CStr> = "strerror";
+    fn wctype(name: std.ffi.CStr) -> u64 = "wctype";
+    fn iswctype(c: u32, class: u64) -> i32 = "iswctype";
+    fn towupper(c: u32) -> u32 = "towupper";
+    fn towlower(c: u32) -> u32 = "towlower";
+    fn btowc(c: i32) -> u32 = "btowc";
+    fn mbrtowc(@ptr mut out: [u32], @ptr text: [u8], n: std.ffi.CSize, @ptr mut state: [u64]) -> std.ffi.CSize = "mbrtowc";
+    fn wcrtomb(@ptr mut out: [u8], c: u32, @ptr mut state: [u64]) -> std.ffi.CSize = "wcrtomb";
+}
+
+/// How bytes make up characters.
+@derive(Copy, Eq)
+pub enum Encoding {
+    /// Every byte is a character, and only ASCII ones are letters.
+    Ascii
+    /// Every byte is a character that the C library knows about.
+    Single
+    Utf8
+    /// Several bytes to some characters, as in Shift JIS.
+    Multi
+}
+
+/// Neither glibc nor macOS has a character with this number.
+pub const NONE: u32 = std.u32.MAX
+
+@derive(Copy)
+pub struct Locale { pub encoding: Encoding }
+
+/// The variable that decides a category, as the C library reads them.
+priv fn setting() -> str needs { std.sys.Env } {
+    for v in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if std.sys.Env.var(v) is .Some(s) && !s.is_empty() { return s.clone() }
+    }
+    "C"
+}
+
+/// Adopts the environment's locale. If the C library doesn't have it, that leaves `C`.
+pub fn Locale.from_env() -> Locale needs { C, std.sys.Env } {
+    let name = setting()
+    if name == "C" || name == "POSIX" { return Locale { encoding: .Ascii } }
+    let mac = std.os.target() is .MacOs
+    if C.setlocale(if mac { 2 } else { 0 }, .Some(c"")).is_none() { return Locale { encoding: .Ascii } }
+    let codeset = match C.nl_langinfo(if mac { 0 } else { 14 }) {
+        .Some(c) => c.to_str() ?? ""
+        .None => ""
+    }
+    Locale { encoding: encoding_of(codeset) }
+}
+
+priv fn encoding_of(codeset: str) -> Encoding {
+    if codeset == "UTF-8" || codeset == "utf8" { return .Utf8 }
+    if codeset == "ANSI_X3.4-1968" || codeset == "US-ASCII" || codeset.is_empty() { return .Ascii }
+    for p in ["EUC", "euc", "SHIFT", "Shift", "SJIS", "BIG5", "Big5", "GB", "JOHAB", "UHC", "TCVN"] {
+        if codeset.starts_with(p) { return .Multi }
+    }
+    .Single
+}
+
+/// Whether `b` starts a character of several bytes.
+pub fn Locale.is_start(l: Locale, b: u8) -> bool needs { C } {
+    match l.encoding {
+        .Ascii | .Single => false
+        .Utf8 => b >= 0xC2 && b <= 0xF4
+        .Multi => {
+            let out: [u32; 1] = [0]
+            let one: [u8; 1] = [b]
+            let state: [u64; 16] = [0; 16]
+            C.mbrtowc(mut out, one, std.ffi.CSize.from_u64(1), mut state).to_u64() == std.u64.MAX - 1
+        }
+    }
+}
+
+/// One character of a text.
+@derive(Copy)
+pub struct Char {
+    /// Bytes it takes, never 0.
+    pub len: u64
+    /// Its number, or [[NONE]] for a byte that isn't part of any.
+    pub code: u32
+}
+
+/// The character at `d[at]`, before `end`.
+pub fn Locale.char_at(l: Locale, d: [u8], at: u64, end: u64) -> Char needs { C } {
+    let b = d[at]
+    match l.encoding {
+        .Ascii => Char { len: 1, code: b.to_u32() }
+        .Single => Char { len: 1, code: C.btowc(b.to_i32()) }
+        .Utf8 => if b < 0x80 { Char { len: 1, code: b.to_u32() } } else { utf8_at(d, at, end) }
+        .Multi => {
+            if b < 0x80 { return Char { len: 1, code: b.to_u32() } }
+            let out: [u32; 1] = [0]
+            let state: [u64; 16] = [0; 16]
+            let n = C.mbrtowc(mut out, d[at..end], std.ffi.CSize.from_u64(end - at), mut state).to_u64()
+            if n == 0 || n > 16 { Char { len: 1, code: NONE } } else { Char { len: n, code: out[0] } }
+        }
+    }
+}
+
+/// Decodes UTF-8 from a byte that isn't ASCII.
+@overflow(wrap)
+priv fn utf8_at(d: [u8], at: u64, end: u64) -> Char {
+    let bad = Char { len: 1, code: NONE }
+    let b = d[at].to_u32()
+    let left = end - at
+    if b < 0xC2 || b > 0xF4 || left < 2 { return bad }
+    let c1 = d[at + 1].to_u32() ^ 0x80
+    if c1 > 0x3F { return bad }
+    if b < 0xE0 { return Char { len: 2, code: ((b & 0x1F) << 6) | c1 } }
+    if left < 3 { return bad }
+    let c2 = d[at + 2].to_u32() ^ 0x80
+    if c2 > 0x3F { return bad }
+    if b < 0xF0 {
+        let c = ((b & 0xF) << 12) | (c1 << 6) | c2
+        return if c < 0x800 || (c >= 0xD800 && c < 0xE000) { bad } else { Char { len: 3, code: c } }
+    }
+    if left < 4 { return bad }
+    let c3 = d[at + 3].to_u32() ^ 0x80
+    if c3 > 0x3F { return bad }
+    let c = ((b & 7) << 18) | (c1 << 12) | (c2 << 6) | c3
+    if c < 0x10000 || c > 0x10FFFF { bad } else { Char { len: 4, code: c } }
+}
+
+/// Appends a character. One that the locale can't write is left out.
+pub fn Locale.push(l: Locale, code: u32, mut out: std.bytes.Bytes) needs { C } {
+    if l.encoding == .Ascii || (code < 0x80 && l.encoding != .Single) {
+        out.push_byte(code.to_u8())
+        return
+    }
+    if l.encoding == .Utf8 {
+        let _ = out.push_scalar(code)
+        return
+    }
+    let buf: [u8; 32] = [0; 32]
+    let state: [u64; 16] = [0; 16]
+    let n = C.wcrtomb(mut buf, code, mut state).to_u64()
+    if n <= 32 { out.push_bytes(buf[..n]) }
+}
+
+pub fn Locale.upper(l: Locale, c: u32) -> u32 needs { C } {
+    if l.encoding == .Ascii { return if c >= 'a' && c <= 'z' { c - 32 } else { c } }
+    if c == NONE { c } else { C.towupper(c) }
+}
+
+pub fn Locale.lower(l: Locale, c: u32) -> u32 needs { C } {
+    if l.encoding == .Ascii { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+    if c == NONE { c } else { C.towlower(c) }
+}
+
+/// A character class.
+@derive(Copy, Eq)
+pub enum Class { Alpha, Upper, Lower, Digit, Xdigit, Space, Punct, Alnum, Print, Graph, Cntrl, Blank }
+
+const NAMES: [str; 12] = [
+    "alpha", "upper", "lower", "digit", "xdigit", "space", "punct", "alnum", "print", "graph", "cntrl", "blank",
+]
+const CLASSES: [Class; 12] = [
+    .Alpha, .Upper, .Lower, .Digit, .Xdigit, .Space, .Punct, .Alnum, .Print, .Graph, .Cntrl, .Blank,
+]
+
+pub fn Class.named(name: [u8]) -> Option<Class> {
+    for i in 0..12 { if std.bytes.eq(name, NAMES[i]) { return .Some(CLASSES[i]) } }
+    .None
+}
+
+priv fn in_ascii(k: Class, c: u32) -> bool {
+    let upper = c >= 'A' && c <= 'Z'
+    let lower = c >= 'a' && c <= 'z'
+    let digit = c >= '0' && c <= '9'
+    let graph = c > ' ' && c < 127
+    match k {
+        .Alpha => upper || lower
+        .Upper => upper
+        .Lower => lower
+        .Digit => digit
+        .Xdigit => digit || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')
+        .Space => c == ' ' || (c >= '\t' && c <= '\r')
+        .Punct => graph && !upper && !lower && !digit
+        .Alnum => upper || lower || digit
+        .Print => graph || c == ' '
+        .Graph => graph
+        .Cntrl => c < ' ' || c == 127
+        .Blank => c == ' ' || c == '\t'
+    }
+}
+
+/// Whether a character is in a class.
+pub fn Locale.is(l: Locale, c: u32, k: Class) -> bool needs { C } {
+    if c < 0x80 { return in_ascii(k, c) }
+    if l.encoding == .Ascii || c == NONE { return false }
+    let name = match k {
+        .Alpha => c"alpha"
+        .Upper => c"upper"
+        .Lower => c"lower"
+        .Digit => c"digit"
+        .Xdigit => c"xdigit"
+        .Space => c"space"
+        .Punct => c"punct"
+        .Alnum => c"alnum"
+        .Print => c"print"
+        .Graph => c"graph"
+        .Cntrl => c"cntrl"
+        .Blank => c"blank"
+    }
+    C.iswctype(c, C.wctype(name)) != 0
+}
+
+/// Whether a character can be part of a word.
+pub fn Locale.is_word(l: Locale, c: u32) -> bool needs { C } { c == '_' || l.is(c, .Alnum) }
+
+/// What an error number means.
+pub fn describe(code: i32) -> str needs { C } {
+    match C.strerror(code) {
+        .Some(c) => c.to_str() ?? "Unknown error"
+        .None => "Unknown error"
+    }
+}

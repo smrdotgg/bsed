@@ -1,0 +1,219 @@
+/// What can be told about a pattern's matches without a text.
+namespace bsed.facts
+
+pub struct Facts {
+    /// The only text it matches.
+    pub literal: Option<Vec<u8>>
+    /// A text that is in every match.
+    pub need: Option<Vec<u8>>
+    /// It can match nothing.
+    pub empty: bool
+    /// Matches start only where lines do, or end only where they do.
+    pub at_start: bool
+    pub at_end: bool
+    /// Bytes that a match which isn't empty can have first, second and third, as far as that is
+    /// known, and last.
+    pub first: Vec<[u64; 4]>
+    pub last: Option<[u64; 4]>
+}
+
+/// `starts` and `ends` say whether `^` and `$` mean the ends of a line.
+pub fn gather(p: bsed.syntax.Pattern, n: bsed.nfa.Nfa) -> Facts {
+    let f = Facts { literal: .None, need: .None, empty: false, at_start: false, at_end: false, first: [], last: .None }
+    f.empty = passes(n)
+    f.at_start = !leads(n, n.start)
+    f.at_end = !comes(n)
+    f.first = firsts(n)
+    f.last = last_of(n)
+    if !p.has_stray {
+        let s = Search { best: [], odds: std.u64.MAX, run: [], plain: true }
+        s.visit(p, p.root, true)
+        s.cut()
+        if s.plain && !s.best.is_empty() { f.literal = .Some(s.best.clone()) }
+        if !s.best.is_empty() { f.need = .Some(s.best) }
+    }
+    f
+}
+
+/// Looks for texts that have to be there.
+priv struct Search {
+    best: Vec<u8>
+    odds: u64
+    /// What comes right before the current element, for certain.
+    run: Vec<u8>
+    /// There has been nothing but bytes.
+    plain: bool
+}
+
+/// Ends the current run.
+priv fn Search.cut(mut s: Search) {
+    if s.run.is_empty() { return }
+    let odds = bsed.hunt.Needle.new(s.run).odds
+    if odds < s.odds {
+        s.odds = odds
+        s.best = s.run.clone()
+    }
+    s.run.clear()
+}
+
+priv fn Search.visit(mut s: Search, p: bsed.syntax.Pattern, x: u32, once: bool) {
+    let n = p.nodes[x.to_u64()]
+    match n.kind {
+        .Empty => {}
+        .Byte => s.run.push(n.a.to_u8())
+        .Cat => for k in n.kids { s.visit(p, k, once) }
+        .Group => s.visit(p, n.kids[0], once)
+        .Assert => s.plain = false
+        .Repeat => {
+            s.plain = false
+            s.cut()
+            if n.a > 0 {
+                s.visit(p, n.kids[0], false)
+                s.cut()
+            }
+        }
+        _ => {
+            s.plain = false
+            s.cut()
+        }
+    }
+}
+
+/// Whether the end can be reached without taking anything, given that every condition holds.
+priv fn passes(n: bsed.nfa.Nfa) -> bool {
+    let seen: Vec<bool> = Vec.filled(n.states.len(), false)
+    let stack: Vec<u32> = [n.start]
+    while stack.try_pop() is .Some(x) {
+        if x == 0 { return true }
+        if seen[x.to_u64()] { continue }
+        seen[x.to_u64()] = true
+        let s = n.states[x.to_u64()]
+        match s.op {
+            .Split => {
+                stack.push(s.next)
+                stack.push(s.alt)
+            }
+            // What a group took can be nothing.
+            .Open | .Close | .CloseMaybe | .Assert | .Back => stack.push(s.next)
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn is_start(c: u32) -> bool {
+    let k = bsed.syntax.condition_of(c)
+    k == .LineStart || k == .TextStart
+}
+
+priv fn is_end(c: u32) -> bool {
+    let k = bsed.syntax.condition_of(c)
+    k == .LineEnd || k == .TextEnd
+}
+
+/// Whether a match can begin at `from` without the start of a line there.
+priv fn leads(n: bsed.nfa.Nfa, from: u32) -> bool {
+    let seen: Vec<bool> = Vec.filled(n.states.len(), false)
+    let stack: Vec<u32> = [from]
+    while stack.try_pop() is .Some(x) {
+        if seen[x.to_u64()] { continue }
+        seen[x.to_u64()] = true
+        let s = n.states[x.to_u64()]
+        match s.op {
+            .Split => {
+                stack.push(s.next)
+                stack.push(s.alt)
+            }
+            .Open | .Close | .CloseMaybe => stack.push(s.next)
+            .Assert => if !is_start(s.arg) { stack.push(s.next) }
+            _ => return true
+        }
+    }
+    false
+}
+
+/// Whether a match can end without the end of a line there.
+priv fn comes(n: bsed.nfa.Nfa) -> bool {
+    let seen: Vec<bool> = Vec.filled(n.states.len(), false)
+    let stack: Vec<u32> = [0]
+    while stack.try_pop() is .Some(x) {
+        if seen[x.to_u64()] { continue }
+        seen[x.to_u64()] = true
+        if x == n.start || n.taker_bounds[x.to_u64()] < n.taker_bounds[x.to_u64() + 1] { return true }
+        for i in n.bounds[x.to_u64()]..n.bounds[x.to_u64() + 1] {
+            let y = n.before[i.to_u64()]
+            let s = n.states[y.to_u64()]
+            if s.op == .Assert && is_end(s.arg) { continue }
+            stack.push(y)
+        }
+    }
+    false
+}
+
+/// The bytes that a state can take, and whether characters of several bytes are among them.
+priv fn bytes_of(n: bsed.nfa.Nfa, s: bsed.nfa.State, mut out: [u64; 4]) -> bool {
+    if s.op == .Byte {
+        out[(s.arg >> 6).to_u64()] |= 1u64 << (s.arg & 63)
+        return false
+    }
+    let set = n.sets[s.arg.to_u64()]
+    for i in 0..4 { out[i] |= set.bytes[i] }
+    if set.wide {
+        // C2 to F4.
+        for b in 0xC2u64..0xF5u64 { out[b >> 6] |= 1u64 << (b & 63) }
+    }
+    set.wide
+}
+
+priv fn firsts(n: bsed.nfa.Nfa) -> Vec<[u64; 4]> {
+    let out: Vec<[u64; 4]> = []
+    let at: Vec<u32> = [n.start]
+    for i in 0..3 {
+        let seen: Vec<bool> = Vec.filled(n.states.len(), false)
+        let next: Vec<u32> = []
+        let set: [u64; 4] = [0; 4]
+        let wide = false
+        while at.try_pop() is .Some(x) {
+            if seen[x.to_u64()] { continue }
+            seen[x.to_u64()] = true
+            let s = n.states[x.to_u64()]
+            match s.op {
+                .Split => {
+                    at.push(s.next)
+                    at.push(s.alt)
+                }
+                .Open | .Close | .CloseMaybe | .Assert => at.push(s.next)
+                .Back => return out
+                .Match => if i > 0 { return out }
+                _ => {
+                    if bytes_of(n, s, mut set) { wide = true }
+                    next.push(s.next)
+                }
+            }
+        }
+        if set[0] & set[1] & set[2] & set[3] == std.u64.MAX { return out }
+        out.push(set)
+        if wide { return out }
+        at = next
+    }
+    out
+}
+
+/// The last bytes of matches that end where a line does. None if any byte will do.
+priv fn last_of(n: bsed.nfa.Nfa) -> Option<[u64; 4]> {
+    let seen: Vec<bool> = Vec.filled(n.states.len(), false)
+    let stack: Vec<u32> = [0]
+    let set: [u64; 4] = [0; 4]
+    while stack.try_pop() is .Some(x) {
+        if seen[x.to_u64()] { continue }
+        seen[x.to_u64()] = true
+        for i in n.taker_bounds[x.to_u64()]..n.taker_bounds[x.to_u64() + 1] {
+            let s = n.states[n.takers[i.to_u64()].to_u64()]
+            if s.op == .Back { return .None }
+            if s.op == .Set && n.sets[s.arg.to_u64()].wide { set[2] = std.u64.MAX }
+            let _ = bytes_of(n, s, mut set)
+        }
+        for i in n.bounds[x.to_u64()]..n.bounds[x.to_u64() + 1] { stack.push(n.before[i.to_u64()]) }
+    }
+    .Some(set)
+}

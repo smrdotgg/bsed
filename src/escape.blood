@@ -1,0 +1,90 @@
+/// Escapes that stand for one character: `\t`, `\cA`, `\d065`, `\o101`, `\x41`.
+namespace bsed.escape
+
+/// `\c\` followed by anything but another backslash.
+pub struct Recursive {}
+
+priv fn digit(c: u8, base: u32) -> Option<u32> {
+    let v: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 } else { return .None }
+    if v < base { .Some(v) } else { .None }
+}
+
+/// The character that the escape at `d[at]`, just after the backslash, stands for. Moves `at` past it.
+pub fn read(d: [u8], mut at: u64) -> Option<u8> fails { Recursive } {
+    if at >= d.len() { return .None }
+    let c: u8 = match d[at] {
+        'a' => 7
+        'f' => 12
+        'n' => 10
+        'r' => 13
+        't' => 9
+        'v' => 11
+        'c' => {
+            if at + 1 >= d.len() {
+                at += 1
+                return .Some('\\')
+            }
+            let x = d[at + 1]
+            if x == '\\' {
+                if at + 2 < d.len() && d[at + 2] != '\\' { return fail Recursive {} }
+                at += 1
+            }
+            at += 2
+            return .Some(control(x))
+        }
+        'd' => return number(d, mut at, 10, 3)
+        'o' => return number(d, mut at, 8, 3)
+        'x' => return number(d, mut at, 16, 2)
+        _ => return .None
+    }
+    at += 1
+    .Some(c)
+}
+
+priv fn number(d: [u8], mut at: u64, base: u32, most: u64) -> Option<u8> {
+    let i = at + 1
+    let n: u32 = 0
+    while i < d.len() && i - at <= most {
+        let .Some(v) = digit(d[i], base) else { break }
+        n = n * base + v
+        i += 1
+    }
+    if i == at + 1 { return .None }
+    at = i
+    .Some((n & 255).to_u8())
+}
+
+/// Puts characters in place of escapes in a pattern. The rest is left to whoever reads it.
+/// With `lists` off, `[\n]` is a backslash and an n.
+pub fn in_pattern(d: [u8], lists: bool) -> std.bytes.Bytes fails { Recursive } {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '[' && !lists {
+            let end = bsed.syntax.list_end(d, i)
+            out.push_bytes(d[i..end])
+            i = end
+            continue
+        }
+        if d[i] != '\\' || i + 1 >= d.len() {
+            out.push_byte(d[i])
+            i += 1
+            continue
+        }
+        let at = i + 1
+        match read(d, mut at)? {
+            .Some(c) => {
+                out.push_byte(c)
+                i = at
+            }
+            .None => {
+                out.push_bytes(d[i..i + 2])
+                i += 2
+            }
+        }
+    }
+    out
+}
+
+/// The character that `\cx` stands for.
+pub fn control(x: u8) -> u8 { (if x >= 'a' && x <= 'z' { x - 32 } else { x }) ^ 0x40 }

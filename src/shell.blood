@@ -1,0 +1,19 @@
+/// Running commands for `e`.
+namespace bsed.shell
+
+/// Runs a command and collects what it prints.
+pub fn run(command: [u8]) -> std.bytes.Bytes needs { std.sys.Process } fails { bsed.fault.Fault } {
+    let out = std.bytes.Bytes.new()
+    let words: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str("/bin/sh")), std.bytes.Bytes.from_vec(std.bytes.of_str("-c"))]
+    let last = std.bytes.Bytes.new()
+    last.push_bytes(command)
+    words.push(last)
+    let o = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let done = try {
+        let c = std.sys.spawn_stdout_raw(std.sys.RawCommand.new(move words), o)?
+        while try { c.read_some(mut out)? } is .Ok(n) && n > 0 {}
+        let _ = std.sys.ReadPipeChild.close(move c)?
+    }
+    if done is .Err(_) { return fail bsed.fault.Fault.new("error subprocess", bsed.fault.PANIC) }
+    out
+}

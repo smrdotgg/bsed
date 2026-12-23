@@ -1,0 +1,921 @@
+/// Running a script, one command after another.
+namespace bsed.machine
+
+pub struct Options {
+    /// Print only what the script says.
+    pub quiet: bool
+    /// Take each file for itself.
+    pub separate: bool
+    /// Write the result over the input, with a backup if this isn't empty.
+    pub in_place: Option<std.bytes.Bytes>
+    /// Follow links to the file to write over.
+    pub follow: bool
+    /// Do what POSIX says when `N` finds no more input.
+    pub strict: bool
+    pub posix: bool
+    pub debug: bool
+    pub unbuffered: bool
+    /// Where `l` breaks lines.
+    pub width: u64
+    pub delim: u8
+    /// How messages about the script start, once it's running.
+    pub origin: str
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Idle, Active, Closed }
+
+/// How far the range of a command has come. It goes on up to line `end`.
+@derive(Copy)
+priv struct Range { phase: Phase, end: u64 }
+
+/// Something to print at the end of the cycle.
+priv enum Later {
+    /// The text of a command.
+    Text { command: u64 }
+    /// The file that a command names.
+    File { command: u64 }
+    Line { text: std.bytes.Bytes }
+}
+
+/// How a cycle ends.
+@derive(Copy)
+priv enum Outcome {
+    /// Print the pattern space unless told not to.
+    Done
+    Delete
+    /// The same, for `D`.
+    Drop
+    /// Start over with what is left.
+    Again
+    Quit { code: u8, print: bool }
+}
+
+/// A file that takes the place of an input once it's complete.
+priv struct Draft { temporary: std.bytes.Bytes, target: std.bytes.Bytes }
+
+pub struct Machine {
+    o: Options
+    s: bsed.script.Script
+    l: bsed.locale.Locale
+    program: std.bytes.Bytes
+    input: bsed.input.Input
+    /// Standard output, standard error, the files the script names, and last the one being edited.
+    streams: Vec<bsed.output.Stream>
+    /// The stream that the pattern space goes to.
+    main: u64
+    /// Which stream each output of the script is, and which of them ended in the middle of a line.
+    targets: Vec<u64>
+    open: Vec<bool>
+    main_open: bool
+    pattern: bsed.space.Space
+    hold: bsed.space.Space
+    spare: std.bytes.Bytes
+    /// Whether what was in `spare` before had an end of line, which `e` takes over.
+    spare_whole: bool
+    ranges: Vec<Range>
+    /// The pattern used last.
+    last: u32
+    /// `s` has replaced something since the last line was read.
+    replaced: bool
+    later: Vec<Later>
+    groups: Vec<u64>
+    /// Files that `R` reads, opened when first needed.
+    readers: Vec<Option<bsed.input.Input>>
+    draft: Option<Draft>
+    /// Some input couldn't be read.
+    failed: bool
+}
+
+const NOWHERE: u64 = std.u64.MAX
+
+pub fn Machine.new(move o: Options, move s: bsed.script.Script, files: Vec<std.bytes.Bytes>, l: bsed.locale.Locale, program: std.bytes.Bytes) -> Machine {
+    let separate = o.separate || o.in_place.is_some()
+    let input = bsed.input.Input.new(files, separate, o.delim, o.unbuffered)
+    let readers: Vec<Option<bsed.input.Input>> = []
+    for _ in 0..s.readers.len() { readers.push(.None) }
+    let n = s.commands.len()
+    let count = s.outputs.len()
+    let quiet = o.quiet || s.quiet
+    o.quiet = quiet
+    Machine {
+        o, s, l, program: program.clone(), input: move input, streams: [], main: 0, targets: [], open: Vec.filled(count, false), main_open: false,
+        pattern: bsed.space.Space.new(), hold: bsed.space.Space.new(), spare: std.bytes.Bytes.new(), spare_whole: true,
+        ranges: Vec.filled(n, Range { phase: .Idle, end: 0 }), last: bsed.script.AGAIN, replaced: false, later: [], groups: [],
+        readers: move readers, draft: .None, failed: false,
+    }
+}
+
+/// Runs the script on all input and returns the exit code.
+pub fn Machine.run(mut m: Machine) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
+    let r = try { m.run_all()? }
+    if r is .Err(_) {
+        // What was printed so far still gets out.
+        for i in 0..m.streams.len() { let _ = try { m.streams[i].flush()? } }
+        if m.draft is .Some(d) { std.os.unlink_bytes_quiet(d.temporary.view_of()) }
+    }
+    r?
+}
+
+priv fn Machine.run_all(mut m: Machine) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
+    m.open_outputs()?
+    m.reset()
+    if m.o.debug { m.trace_script()? }
+    let code: u8 = 0
+    while m.next_line()? {
+        if m.o.debug { m.trace_input()? }
+        let outcome: Outcome = .Again
+        while outcome is .Again {
+            outcome = m.cycle()?
+            m.finish_cycle(outcome)?
+        }
+        if outcome is .Quit { code: c, print: _ } {
+            code = c
+            m.input.give_back()
+            m.finish_file()?
+            break
+        }
+    }
+    for i in 0..m.streams.len() {
+        if try { m.streams[i].flush()? } is .Err(b) { return fail b.fault() }
+    }
+    if m.failed { bsed.fault.INPUT } else { code }
+}
+
+/// Opens the files that the script writes to.
+priv fn Machine.open_outputs(mut m: Machine) needs { std.os.Libc, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
+    m.streams.push(bsed.output.Stream.new(1, "stdout", m.o.unbuffered || bsed.posix.Calls.isatty(1) == 1))
+    m.streams.push(bsed.output.Stream.new(2, "stderr", true))
+    for name in m.s.outputs {
+        let n = name.view_of()
+        if std.bytes.eq(n, "/dev/stdout") || std.bytes.eq(n, "/dev/stderr") {
+            m.targets.push(if n[8] == 'o' { 0 } else { 1 })
+            continue
+        }
+        match try { bsed.posix.open(n, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 0o666)? } {
+            .Ok(raw) => {
+                m.targets.push(m.streams.len())
+                m.streams.push(bsed.output.Stream.new(raw, n, m.o.unbuffered))
+            }
+            .Err(e) => return fail bsed.fault.Fault.io("couldn't open file ", n, "", e)
+        }
+    }
+}
+
+/// Forgets what came before, for a file that is a text of its own.
+priv fn Machine.reset(mut m: Machine) needs { std.os.Libc } {
+    m.input.line = 0
+    // GNU sed keeps whether what was held ended in a newline.
+    m.hold.clear()
+    for i in 0..m.ranges.len() {
+        let c = m.s.commands[i].from
+        m.ranges[i] = Range { phase: if c is .Line { n } && n == 0 { .Active } else { .Idle }, end: 0 }
+    }
+    for i in 0..m.readers.len() {
+        let .Some(r) = std.mem.take(mut m.readers[i]) else { continue }
+        r.rewind()
+        m.readers[i] = .Some(r)
+    }
+}
+
+/// Opens the next input that can be read. False if there are none left.
+priv fn Machine.open_next(mut m: Machine) -> bool needs { std.os.Libc, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
+    while m.input.has_next() {
+        m.input.advance()
+        let name = std.bytes.Bytes.new()
+        name.push_bytes(m.input.open_name())
+        if m.o.in_place.is_none() && std.bytes.eq(name.view_of(), "-") {
+            m.input.begin(0)
+            return true
+        }
+        if m.o.follow { m.input.rename(bsed.links.follow(name.view_of())?) }
+        match try { bsed.posix.open(name.view_of(), std.os.O_RDONLY, 0)? } {
+            .Ok(raw) => {
+                if m.o.in_place.is_some() { m.start_draft(raw, name)? }
+                m.input.begin(raw)
+                return true
+            }
+            .Err(e) => {
+                m.failed = true
+                bsed.fault.Fault.io("can't read ", name.view_of(), "", e).print(m.program.view_of())
+            }
+        }
+    }
+    false
+}
+
+priv fn Machine.unreadable(m: Machine, e: std.os.Errno) -> bsed.fault.Fault needs { bsed.locale.C } {
+    let name = m.input.open_name()
+    bsed.fault.Fault.io("read error on ", if m.input.raw == 0 { "stdin" } else { name }, "", e)
+}
+
+/// Whether there is another line, in this file if each is for itself.
+priv fn Machine.has_more(mut m: Machine) -> bool needs { std.os.Libc, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
+    loop {
+        if m.input.at < m.input.end { return true }
+        if m.input.raw >= 0 {
+            match try { m.input.has_more(m.pattern.inside)? } {
+                .Ok(more) => if more { return true }
+                .Err(e) => return fail m.unreadable(e)
+            }
+        }
+        if m.input.separate { return false }
+        m.input.close()
+        if !m.open_next()? { return false }
+    }
+}
+
+/// Takes a line of the open file.
+priv fn Machine.take(mut m: Machine, join: bool) -> bool needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    match try { m.input.take(join)? } {
+        .Ok(any) => any
+        .Err(e) => return fail m.unreadable(e)
+    }
+}
+
+/// Reads a line into the pattern space. False at the end of all input.
+priv fn Machine.next_line(mut m: Machine) -> bool needs { std.os.Libc, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
+    loop {
+        if m.input.at < m.input.end || m.input.raw >= 0 {
+            if m.take(false)? {
+                m.pattern.inside = true
+                m.pattern.whole = m.input.whole
+                m.replaced = false
+                return true
+            }
+            m.finish_file()?
+        }
+        if !m.open_next()? { return false }
+        if m.input.separate { m.reset() }
+    }
+}
+
+/// Closes the input, and puts the draft in its place if there is one.
+priv fn Machine.finish_file(mut m: Machine) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    m.input.close()
+    if m.draft.is_none() { return }
+    let last = m.streams.len() - 1
+    if try { m.streams[last].flush()? } is .Err(b) { return fail b.fault() }
+    bsed.posix.close(m.streams[last].raw)
+    m.streams.truncate(last)
+    m.main = 0
+    m.main_open = false
+    let .Some(d) = std.mem.take(mut m.draft) else { return }
+    let target = d.target.view_of()
+    if m.o.in_place is .Some(suffix) && !suffix.is_empty() {
+        let backup = backup_name(target, suffix.view_of())
+        if !std.bytes.eq(backup.view_of(), target) && try { std.os.rename_bytes(target, backup.view_of())? } is .Err(e) {
+            std.os.unlink_bytes_quiet(d.temporary.view_of())
+            return fail bsed.fault.Fault.io("cannot rename ", target, "", e)
+        }
+    }
+    if try { std.os.rename_bytes(d.temporary.view_of(), target)? } is .Err(e) {
+        std.os.unlink_bytes_quiet(d.temporary.view_of())
+        return fail bsed.fault.Fault.io("cannot rename ", d.temporary.view_of(), "", e)
+    }
+}
+
+/// The part of a path up to the last slash.
+priv fn folder(path: [u8]) -> u64 {
+    match std.bytes.rfind_byte(path, '/') {
+        .Some(i) => i + 1
+        .None => 0
+    }
+}
+
+/// `suffix` goes on the end of the path, or the path takes the place of its asterisks.
+priv fn backup_name(path: [u8], suffix: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if std.bytes.find_byte(suffix, 0, suffix.len(), '*') == suffix.len() {
+        out.push_bytes(path)
+        out.push_bytes(suffix)
+    } else {
+        for c in suffix { if c == '*' { out.push_bytes(path) } else { out.push_byte(c) } }
+    }
+    out
+}
+
+/// Starts a file next to the input that is to take its place.
+priv fn Machine.start_draft(mut m: Machine, raw: i32, name: std.bytes.Bytes) needs { std.os.Libc, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
+    let refuse = "couldn't edit "
+    if bsed.posix.Calls.isatty(raw) == 1 { return fail bsed.fault.Fault.about(refuse, name.view_of(), ": is a terminal", bsed.fault.PANIC) }
+    let st = match try { bsed.posix.look(raw)? } {
+        .Ok(s) => s
+        .Err(e) => return fail bsed.fault.Fault.io("couldn't stat ", name.view_of(), "", e)
+    }
+    if !bsed.posix.is_regular(st) { return fail bsed.fault.Fault.about(refuse, name.view_of(), ": not a regular file", bsed.fault.PANIC) }
+    let target = std.bytes.Bytes.new()
+    target.push_bytes(m.input.open_name())
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let t = std.bytes.Bytes.new()
+    for _ in 0..100u64 {
+        t.clear()
+        t.push_bytes(target.view_range(0, folder(target.view_of())))
+        if t.is_empty() { t.push_str("./") }
+        t.push_str("sed")
+        let spare: Vec<u8> = [1, 2, 3, 4, 5, 6]
+        let noise = std.sys.Random.bytes(6) ?? spare
+        for b in noise { t.push_byte(letters.byte(b.to_u64() % 62)) }
+        match try { bsed.posix.open(t.view_of(), std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0o600)? } {
+            .Ok(out) => {
+                // Not everyone may give files away, and then the new one is ours.
+                let _ = try { bsed.posix.Calls.fchown(out, std.sys.stat_uid(st), std.sys.stat_gid(st))? }
+                let _ = try { bsed.posix.Calls.fchmod(out, (std.sys.stat_mode(st) & 0o7777).to_u32())? }
+                m.main = m.streams.len()
+                m.streams.push(bsed.output.Stream.new(out, t.view_of(), false))
+                m.main_open = false
+                m.draft = .Some(Draft { temporary: t, target })
+                return
+            }
+            .Err(e) => if e.code != std.os.EEXIST { return fail bsed.fault.Fault.io("couldn't open temporary file ", t.view_of(), "", e) }
+        }
+    }
+    return fail bsed.fault.Fault.about("couldn't open temporary file ", t.view_of(), "", bsed.fault.PANIC)
+}
+
+// Printing.
+
+/// Ends the line that the last output left open.
+@inline
+priv fn Machine.end_line(mut m: Machine) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    if m.main_open {
+        m.main_open = false
+        let one: [u8; 1] = [m.o.delim]
+        put(mut m.streams[m.main], one)?
+    }
+}
+
+@inline
+priv fn put(mut s: bsed.output.Stream, d: [u8]) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    if try { s.put(d)? } is .Err(b) { return fail b.fault() }
+}
+
+@inline
+priv fn settle(mut s: bsed.output.Stream) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    if s.eager && try { s.flush()? } is .Err(b) { return fail b.fault() }
+}
+
+/// Prints something as it is.
+priv fn Machine.print(mut m: Machine, d: [u8]) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    m.end_line()?
+    put(mut m.streams[m.main], d)?
+    settle(mut m.streams[m.main])?
+}
+
+/// Prints the pattern space, or its first line.
+priv fn Machine.print_pattern(mut m: Machine, first: bool) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    m.end_line()?
+    m.main_open = !emit(mut m.streams[m.main], m.pattern.view_in(m.input), m.pattern.whole, m.o.delim, first)?
+}
+
+/// Writes the pattern space or its first line to one of the script's files.
+priv fn Machine.write_pattern(mut m: Machine, which: u64, first: bool) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    let t = m.targets[which]
+    let one: [u8; 1] = [m.o.delim]
+    if m.open[which] { put(mut m.streams[t], one)? }
+    m.open[which] = !emit(mut m.streams[t], m.pattern.view_in(m.input), m.pattern.whole, m.o.delim, first)?
+}
+
+/// Writes a text and the end of its line. False if it has none.
+priv fn emit(mut s: bsed.output.Stream, d: [u8], whole: bool, delim: u8, first: bool) -> bool needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    let end = if first { std.bytes.find_byte(d, 0, d.len(), delim) } else { d.len() }
+    put(mut s, d[..end])?
+    let ended = whole || end < d.len()
+    if ended {
+        let one: [u8; 1] = [delim]
+        put(mut s, one)?
+    }
+    settle(mut s)?
+    ended
+}
+
+/// Prints a line that isn't from the input.
+priv fn Machine.print_line(mut m: Machine, d: [u8]) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    m.end_line()?
+    let _ = emit(mut m.streams[m.main], d, true, m.o.delim, false)?
+}
+
+/// Prints the text of `i` or `c`. Its last newline is the end of a line.
+priv fn Machine.print_text(mut m: Machine, i: u64) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    if m.s.commands[i].text.is_empty() { return }
+    m.end_line()?
+    let t = m.s.commands[i].text.view_of()
+    let _ = emit(mut m.streams[m.main], t[..t.len() - 1], true, m.o.delim, false)?
+}
+
+/// Writes out everything, so that others see it in files.
+priv fn Machine.flush_all(mut m: Machine) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    for i in 0..m.streams.len() { if try { m.streams[i].flush()? } is .Err(b) { return fail b.fault() } }
+}
+
+// The end of a cycle.
+
+@inline
+priv fn Machine.finish_cycle(mut m: Machine, outcome: Outcome) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    let print = match outcome {
+        .Done => !m.o.quiet
+        .Quit { code: _, print } => print && !m.o.quiet
+        _ => false
+    }
+    if m.o.debug && (outcome is .Done || outcome is .Delete) { m.trace("END-OF-CYCLE:\n")? }
+    if print { m.print_pattern(false)? }
+    if outcome is .Quit { code: _, print: p } {
+        if p {
+            m.end_line()?
+            m.print_later()?
+        }
+        return
+    }
+    if m.later.len() > 0 { m.print_later()? }
+}
+
+/// Prints what `a`, `r` and `R` left for later.
+@cold
+priv fn Machine.print_later(mut m: Machine) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    let all = std.mem.take(mut m.later)
+    for x in all {
+        match x {
+            .Text { command } => {
+                m.end_line()?
+                put(mut m.streams[m.main], m.s.commands[command].text.view_of())?
+            }
+            .Line { text } => {
+                m.end_line()?
+                put(mut m.streams[m.main], text.view_of())?
+            }
+            .File { command } => m.print_file(command)?
+        }
+    }
+    settle(mut m.streams[m.main])?
+}
+
+/// Copies the file that command `i` names. Nobody hears of one that can't be read.
+priv fn Machine.print_file(mut m: Machine, i: u64) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    m.flush_all()?
+    let name = m.s.commands[i].text.view_of()
+    let raw = if std.bytes.eq(name, "/dev/stdin") { 0 } else {
+        match try { bsed.posix.open(name, std.os.O_RDONLY, 0)? } {
+            .Ok(raw) => raw
+            .Err(_) => return m.end_line()?
+        }
+    }
+    let b = std.bytes.Bytes.zeroed(1 << 16)
+    m.end_line()?
+    while try { bsed.posix.read(raw, mut b.slice_mut(0, b.len()))? } is .Ok(n) && n > 0 {
+        put(mut m.streams[m.main], b.view_range(0, n))?
+    }
+    bsed.posix.close(raw)
+}
+
+/// Keeps the next line of a file that `R` reads for later.
+priv fn Machine.read_later(mut m: Machine, which: u64) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    if m.readers[which].is_none() {
+        m.flush_all()?
+        let name = m.s.readers[which].view_of()
+        let r = bsed.input.Input.new([], true, m.o.delim, false)
+        r.advance()
+        if std.bytes.eq(name, "/dev/stdin") { r.begin(0) } else if try { bsed.posix.open(name, std.os.O_RDONLY, 0)? } is .Ok(raw) { r.begin(raw) }
+        m.readers[which] = .Some(r)
+    }
+    let .Some(r) = std.mem.take(mut m.readers[which]) else { return }
+    if r.raw >= 0 && try { r.take(false)? } is .Ok(true) {
+        let text = std.bytes.Bytes.new()
+        text.push_bytes(r.d.view_range(r.lo, r.hi))
+        if r.whole { text.push_byte(m.o.delim) }
+        m.later.push(.Line { text })
+    }
+    m.readers[which] = .Some(r)
+}
+
+// Addresses.
+
+/// Whether the pattern space has a match for a pattern.
+priv fn Machine.has_match(mut m: Machine, which: u32) -> bool needs { bsed.locale.C } fails { bsed.fault.Fault } {
+    let r = m.pick(which)?
+    let d = m.pattern.view_in(m.input)
+    let at = bsed.regex.Span { from: 0, to: 0 }
+    m.s.regexes[r].forget()
+    m.s.regexes[r].search(d, 0, d.len(), 0, mut at)
+}
+
+/// The pattern to use, which is the last one if there is none.
+@inline
+priv fn Machine.pick(mut m: Machine, which: u32) -> u64 fails { bsed.fault.Fault } {
+    if which != bsed.script.AGAIN { m.last = which }
+    if m.last == bsed.script.AGAIN { return fail m.wrong("no previous regular expression") }
+    m.last.to_u64()
+}
+
+/// Something about the script that only shows once it's running.
+@cold
+priv fn Machine.wrong(m: Machine, why: str) -> bsed.fault.Fault { bsed.fault.Fault.new("${m.o.origin}: $why", bsed.fault.USAGE) }
+
+/// Whether command `i` is for the current line.
+@inline
+priv fn Machine.applies(mut m: Machine, i: u64) -> bool needs { std.os.Libc, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
+    let c = m.s.commands[i]
+    if c.from is .Always { return !c.negated }
+    let negated = c.negated
+    let yes = if c.to is .Nowhere { m.starts(i)? } else { m.in_range(i)? }
+    yes != negated
+}
+
+/// Whether the first address of command `i` is the current line.
+priv fn Machine.starts(mut m: Machine, i: u64) -> bool needs { std.os.Libc, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
+    let n = m.input.line
+    match m.s.commands[i].from {
+        .Always => true
+        .Line { n: x } => n == x
+        .Step { first, by } => n >= first && (n - first) % by == 0
+        .Last => !m.has_more()?
+        .Match { which } => m.has_match(which)?
+    }
+}
+
+/// The same for a range.
+priv fn Machine.in_range(mut m: Machine, i: u64) -> bool needs { std.os.Libc, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
+    let n = m.input.line
+    let from = m.s.commands[i].from
+    let to = m.s.commands[i].to
+    let r = m.ranges[i]
+    let by_number = from is .Line { n: _ }
+    // A range that starts at a line happens once.
+    let over: Phase = if by_number { .Closed } else { .Idle }
+    if r.phase == .Active {
+        let done = false
+        let yes = true
+        match to {
+            .Line { n: x } => {
+                done = n >= x
+                yes = n <= x
+            }
+            .More { n: _ } | .Multiple { n: _ } => done = n >= r.end
+            .Step { first, by } => done = n >= first && (n - first) % by == 0
+            .Last => done = !m.has_more()?
+            .Match { which } => done = m.has_match(which)?
+            .Nowhere => {}
+        }
+        if done { m.ranges[i].phase = over }
+        return yes
+    }
+    if from is .Line { n: x } {
+        if r.phase == .Closed || n < x { return false }
+        if to is .Line { n: y } && n > y && n != x { return false }
+    } else if !m.starts(i)? { return false }
+    let end: u64 = match to {
+        .Line { n: x } => x
+        .More { n: x } => n + x
+        .Step { first, by } => if n >= first && (n - first) % by == 0 { n } else { NOWHERE }
+        .Multiple { n: x } => if x == 0 { n } else { n + x - n % x }
+        .Last => if m.has_more()? { NOWHERE } else { n }
+        .Match { which: _ } => NOWHERE
+        .Nowhere => n
+    }
+    m.ranges[i] = Range { phase: if end > n { .Active } else { over }, end }
+    true
+}
+
+// Commands.
+
+/// Runs the script on the pattern space.
+priv fn Machine.cycle(mut m: Machine) -> Outcome needs { std.os.Libc, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
+    let i: u64 = 0
+    let end = m.s.commands.len()
+    if m.o.debug { m.trace_pattern()? }
+    while i < end {
+        let yes = m.applies(i)?
+        let name = m.s.commands[i].name
+        if m.o.debug { m.trace_command(i)? }
+        if !yes {
+            i = if name == '{' { m.s.commands[i].target } else { i + 1 }
+            continue
+        }
+        match name {
+            '{' | '}' | ':' => {}
+            's' => m.substitute(i)?
+            'p' => m.print_pattern(false)?
+            'd' => return .Delete
+            'b' => {
+                i = m.s.commands[i].target
+                continue
+            }
+            't' => if m.replaced {
+                m.replaced = false
+                i = m.s.commands[i].target
+                continue
+            }
+            'T' => if m.replaced { m.replaced = false } else {
+                i = m.s.commands[i].target
+                continue
+            }
+            'N' => if !m.join_next()? { return if m.o.strict { .Delete } else { .Done } }
+            'n' => {
+                if !m.has_more()? { return .Done }
+                if !m.o.quiet { m.print_pattern(false)? }
+                if m.later.len() > 0 { m.print_later()? }
+                let _ = m.take(false)?
+                m.pattern.inside = true
+                m.pattern.whole = m.input.whole
+                m.replaced = false
+            }
+            'D' => {
+                let d = m.pattern.view_in(m.input)
+                let p = std.bytes.find_byte(d, 0, d.len(), m.o.delim)
+                if p == d.len() { return .Drop }
+                if m.pattern.inside { m.input.lo += p + 1 } else { m.pattern.from += p + 1 }
+                return .Again
+            }
+            'P' => m.print_pattern(true)?
+            'g' => m.pattern.become(m.hold, m.input)
+            'G' => m.pattern.join(m.hold, m.o.delim, m.input)
+            'h' => m.hold.become(m.pattern, m.input)
+            'H' => m.hold.join(m.pattern, m.o.delim, m.input)
+            'x' => {
+                m.pattern.settle(m.input)
+                std.mem.swap(mut m.pattern, mut m.hold)
+            }
+            'z' => m.pattern.clear()
+            'y' => m.translate(m.s.commands[i].which)
+            '=' => {
+                let t = std.bytes.Bytes.new()
+                t.push_u64(m.input.line)
+                m.print_line(t.view_of())?
+            }
+            'l' => m.show(m.s.commands[i].number ?? m.o.width)?
+            'a' => m.later.push(.Text { command: i })
+            'i' => m.print_text(i)?
+            'c' => {
+                if m.ranges[i].phase != .Active || m.s.commands[i].to is .Nowhere { m.print_text(i)? }
+                return .Delete
+            }
+            // `0r` puts the file in front of the first line.
+            'r' => if m.s.commands[i].number.is_some() { m.print_file(i)? } else { m.later.push(.File { command: i }) }
+            'R' => m.read_later(m.s.commands[i].which)?
+            'w' => m.write_pattern(m.s.commands[i].which, false)?
+            'W' => m.write_pattern(m.s.commands[i].which, true)?
+            'q' => return .Quit { code: ((m.s.commands[i].number ?? 0) & 255).to_u8(), print: true }
+            'Q' => return .Quit { code: ((m.s.commands[i].number ?? 0) & 255).to_u8(), print: false }
+            'e' => m.execute(i)?
+            'F' => {
+                let t = std.bytes.Bytes.new()
+                t.push_bytes(m.input.open_name())
+                m.print_line(t.view_of())?
+            }
+            _ => {
+                let one: [u8; 1] = [name]
+                return fail bsed.fault.Fault.about("INTERNAL ERROR: Bad cmd ", one, "", bsed.fault.PANIC)
+            }
+        }
+        if m.o.debug { m.trace_effect(name)? }
+        i += 1
+    }
+    .Done
+}
+
+/// Adds the next line to the pattern space. False if there is none.
+priv fn Machine.join_next(mut m: Machine) -> bool needs { std.os.Libc, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
+    if !m.has_more()? { return false }
+    if m.later.len() > 0 { m.print_later()? }
+    let _ = m.take(m.pattern.inside)?
+    if !m.pattern.inside {
+        m.pattern.d.push_byte(m.o.delim)
+        m.pattern.d.push_bytes(m.input.d.view_range(m.input.lo, m.input.hi))
+    }
+    m.pattern.whole = m.input.whole
+    m.replaced = false
+    true
+}
+
+/// `y`.
+priv fn Machine.translate(mut m: Machine, which: u64) needs { bsed.locale.C } {
+    let d = m.pattern.view_in(m.input)
+    m.spare.clear()
+    let y = m.s.maps[which]
+    if y.wide.is_empty() {
+        for b in d { m.spare.push_byte(y.bytes[b.to_u64()]) }
+    } else {
+        let i: u64 = 0
+        while i < d.len() {
+            let len = m.l.char_at(d, i, d.len()).len
+            let c = d[i..i + len]
+            for (from, to) in y.wide {
+                if std.bytes.eq(from.view_of(), c) {
+                    c = to.view_of()
+                    break
+                }
+            }
+            m.spare.push_bytes(c)
+            i += len
+        }
+    }
+    m.adopt()
+}
+
+/// Makes what is in `spare` the pattern space.
+priv fn Machine.adopt(mut m: Machine) {
+    std.mem.swap(mut m.pattern.d, mut m.spare)
+    m.pattern.from = 0
+    m.pattern.inside = false
+}
+
+/// `s`.
+priv fn Machine.substitute(mut m: Machine, i: u64) needs { std.os.Libc, std.sys.Process, bsed.locale.C } fails { bsed.fault.Fault } {
+    let which = m.s.commands[i].which
+    if !m.edit(which)? { return }
+    m.replaced = true
+    let print = m.s.edits[which].print
+    if print == .Before { m.print_pattern(false)? }
+    if m.s.edits[which].run {
+        let out = m.run_shell(m.pattern.view_in(m.input))?
+        if out.len() > 0 && out.byte(out.len() - 1) == m.o.delim { out.truncate(out.len() - 1) }
+        m.spare = out
+        m.adopt()
+    }
+    if print == .After { m.print_pattern(false)? }
+    if m.s.edits[which].output is .Some(o) { m.write_pattern(o, false)? }
+}
+
+/// Replaces matches in the pattern space. False if there are none to replace.
+priv fn Machine.edit(mut m: Machine, which: u64) -> bool needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    let r = m.pick(m.s.edits[which].regex)?
+    let groups = m.s.edits[which].groups
+    if groups > m.s.regexes[r].groups && m.s.sources[r].bare && !m.o.posix { return fail m.wrong(bsed.parse.no_group(groups)) }
+    m.s.sources[r].bare = false
+    let d = m.pattern.view_in(m.input)
+    let end = d.len()
+    let number = m.s.edits[which].number
+    let every = m.s.edits[which].every
+    let span = bsed.regex.Span { from: 0, to: 0 }
+    let at: u64 = 0
+    let copied: u64 = 0
+    let last = NOWHERE
+    let count: u64 = 0
+    let any = false
+    m.s.regexes[r].forget()
+    while at <= end && m.s.regexes[r].search(d, 0, end, at, mut span) {
+        let empty = span.from == span.to
+        // Nothing doesn't match right after something did.
+        if !empty || span.from != last {
+            count += 1
+            last = span.to
+            if count >= number {
+                if !any { m.spare.clear() }
+                any = true
+                m.spare.push_bytes(d[copied..span.from])
+                if groups > 0 { m.s.regexes[r].track(d, 0, end, span, mut m.groups) } else {
+                    m.groups.clear()
+                    m.groups.push(span.from)
+                    m.groups.push(span.to)
+                }
+                bsed.replace.push(m.s.edits[which], d, m.groups, m.l, mut m.spare)
+                copied = span.to
+                if !every { break }
+            }
+        }
+        at = span.to
+        if empty { at += if at < end { m.l.char_at(d, at, end).len } else { 1 } }
+    }
+    if any { m.spare.push_bytes(d[copied..]) }
+    if m.o.debug && count > 0 {
+        let old = std.bytes.Bytes.new()
+        old.push_bytes(d)
+        m.s.regexes[r].forget()
+        if m.s.regexes[r].search(old.view_of(), 0, end, 0, mut span) { m.s.regexes[r].track(old.view_of(), 0, end, span, mut m.groups) }
+        m.trace_match(old.view_of())?
+    }
+    if !any { return false }
+    m.adopt()
+    m.spare_whole = m.pattern.whole
+    true
+}
+
+/// Runs a command, with everything written that it might want to see.
+priv fn Machine.run_shell(mut m: Machine, command: [u8]) -> std.bytes.Bytes needs { std.os.Libc, std.sys.Process, bsed.locale.C } fails { bsed.fault.Fault } {
+    let c = std.bytes.Bytes.new()
+    // The shell sees no further than the first NUL.
+    c.push_bytes(command[..std.bytes.find_byte(command, 0, command.len(), 0)])
+    m.flush_all()?
+    bsed.shell.run(c.view_of())?
+}
+
+/// `e`.
+priv fn Machine.execute(mut m: Machine, i: u64) needs { std.os.Libc, std.sys.Process, bsed.locale.C } fails { bsed.fault.Fault } {
+    if m.s.commands[i].text.is_empty() {
+        let out = m.run_shell(m.pattern.view_in(m.input))?
+        if out.len() > 0 && out.byte(out.len() - 1) == m.o.delim { out.truncate(out.len() - 1) }
+        m.spare = out
+        m.adopt()
+        std.mem.swap(mut m.pattern.whole, mut m.spare_whole)
+        return
+    }
+    let out = m.run_shell(m.s.commands[i].text.view_of())?
+    if !out.is_empty() { m.print(out.view_of())? }
+}
+
+/// `l`: the pattern space with everything visible, in lines of at most `width` characters.
+priv fn Machine.show(mut m: Machine, width: u64) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    let out = std.bytes.Bytes.new()
+    let column: u64 = 0
+    for c in m.pattern.view_in(m.input) {
+        let before = out.len()
+        bsed.show.push(c, mut out)
+        let len = out.len() - before
+        if width > 0 && column + len > width - 1 {
+            out.truncate(before)
+            out.push_byte('\\')
+            out.push_byte(m.o.delim)
+            bsed.show.push(c, mut out)
+            column = 0
+        }
+        column += len
+    }
+    out.push_byte('$')
+    m.print_line(out.view_of())?
+}
+
+// `--debug`.
+
+/// Prints something in between, wherever the output is.
+@cold
+priv fn Machine.trace(mut m: Machine, d: [u8]) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } { put(mut m.streams[0], d)? }
+
+@cold
+priv fn Machine.trace_script(mut m: Machine) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    let out = std.bytes.Bytes.new()
+    bsed.trace.push_script(m.s, mut out)
+    m.trace(out.view_of())?
+}
+
+@cold
+priv fn Machine.trace_input(mut m: Machine) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("INPUT:   '")
+    out.push_bytes(if m.input.raw == 0 { "STDIN" } else { m.input.name() })
+    out.push_str("' line ")
+    out.push_u64(m.input.line)
+    out.push_byte('\n')
+    m.trace(out.view_of())?
+}
+
+@cold
+priv fn Machine.trace_pattern(mut m: Machine) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("PATTERN: ")
+    for c in m.pattern.view_in(m.input) { bsed.show.push(c, mut out) }
+    out.push_byte('\n')
+    m.trace(out.view_of())?
+}
+
+@cold
+priv fn Machine.trace_hold(mut m: Machine) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HOLD:    ")
+    for c in m.hold.view_in(m.input) { bsed.show.push(c, mut out) }
+    out.push_byte('\n')
+    m.trace(out.view_of())?
+}
+
+@cold
+priv fn Machine.trace_command(mut m: Machine, i: u64) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("COMMAND: ")
+    for _ in 0..bsed.trace.depth_of(m.s, i) { out.push_str("  ") }
+    bsed.trace.push_command(m.s, i, mut out)
+    m.trace(out.view_of())?
+}
+
+/// Shows what a command has changed.
+@cold
+priv fn Machine.trace_effect(mut m: Machine, name: u8) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    match name {
+        's' | 'y' | 'n' | 'N' | 'G' | 'z' => m.trace_pattern()?
+        'h' | 'H' | 'g' => m.trace_hold()?
+        'x' => {
+            m.trace_pattern()?
+            m.trace_hold()?
+        }
+        _ => {}
+    }
+}
+
+/// Shows where the groups of a match are.
+@cold
+priv fn Machine.trace_match(mut m: Machine, d: [u8]) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("MATCHED REGEX REGISTERS\n")
+    for i in 0..m.groups.len() / 2 {
+        let from = m.groups[2 * i]
+        let to = m.groups[2 * i + 1]
+        if from == NOWHERE || to == NOWHERE { continue }
+        out.push_str("  regex[")
+        out.push_u64(i)
+        out.push_str("] = ")
+        out.push_u64(from)
+        out.push_byte('-')
+        out.push_u64(to)
+        out.push_str(" '")
+        out.push_bytes(d[from..to])
+        out.push_str("'\n")
+    }
+    m.trace(out.view_of())?
+}

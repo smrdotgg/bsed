@@ -1,0 +1,385 @@
+/// Regular expressions as `sed` uses them.
+///
+/// A match is the first there is, and of those the longest. There are two ways to look for one:
+/// [[Regex.search]] in a text whose ends are known, and [[Regex.next]] in a buffer full of lines,
+/// which passes over lines without a match without even finding where they end.
+namespace bsed.regex
+
+pub struct Options {
+    pub extended: bool
+    pub fold: bool
+    pub multiline: bool
+    pub posix: bool
+    pub lenient: bool
+    /// The byte that ends lines.
+    pub delim: u8
+}
+
+/// Where a match starts and ends.
+@derive(Copy)
+pub struct Span { pub from: u64, pub to: u64 }
+
+/// How to find the next line with a match in a buffer.
+@derive(Copy, Eq)
+priv enum Way {
+    /// Look for the text that is the whole pattern.
+    Literal
+    /// Look for a text that every match has.
+    Need
+    /// Look for bytes that matches start with, and try from there.
+    Sieve
+    /// Try at the start of every line, or of those that start right.
+    Head
+    /// Look backwards from the end of every line, or of those that end right.
+    Tail
+    /// Read everything.
+    Scan
+    /// Take every line by itself.
+    Each
+}
+
+pub struct Regex {
+    n: bsed.nfa.Nfa
+    l: bsed.locale.Locale
+    fold: bool
+    delim: u8
+    /// Groups, not counting the whole match.
+    pub groups: u32
+    wordy: bool
+    has_back: bool
+    empty: bool
+    at_start: bool
+    at_end: bool
+    way: Way
+    literal: Option<bsed.hunt.Needle>
+    need: Option<bsed.hunt.Needle>
+    /// Where matches can start, from the bytes they start with.
+    sieve: Option<bsed.hunt.Sieve>
+    /// The same with an end of line before, or for the last byte with one after.
+    outer: Option<bsed.hunt.Sieve>
+    /// Automata, made when first needed. `line` and `tail` stop at the end of a line.
+    line: bsed.auto.Auto
+    text: bsed.auto.Auto
+    scan: bsed.auto.Auto
+    starts: bsed.auto.Auto
+    tail: bsed.auto.Auto
+    tracker: bsed.track.Tracker
+    slow: bsed.slow.Slow
+    /// Groups that the slow matcher found along with its last match.
+    found: Vec<u64>
+    has_found: bool
+    /// Bytes read in vain by trying from places the sieve found, less those it was worth.
+    waste: u64
+    /// Positions where matches can start, a bit each, for the text `marked`.
+    marks: Vec<u64>
+    marked: Span
+}
+
+const NO_SPAN: Span = Span { from: 1, to: 0 }
+
+/// Compiles a pattern.
+pub fn Regex.new(d: [u8], o: Options, l: bsed.locale.Locale) -> Regex needs { bsed.locale.C } fails { bsed.syntax.Bad } {
+    let p = bsed.syntax.read(d, bsed.syntax.Options { extended: o.extended, fold: o.fold, multiline: o.multiline, posix: o.posix, lenient: o.lenient, delim: o.delim }, l)?
+    let n = match bsed.nfa.build(p, o.multiline, if o.multiline { o.delim } else { '\n' }) {
+        .Some(n) => n
+        .None => return fail bsed.syntax.Bad { why: "Regular expression too big" }
+    }
+    let f = bsed.facts.gather(p, n)
+    let slow = p.has_back || p.has_stray || l.encoding == .Multi
+    let edge: [u64; 4] = [0; 4]
+    edge[(o.delim >> 6).to_u64()] = 1u64 << (o.delim & 63)
+    let outer: Vec<[u64; 4]> = []
+    if f.at_start && !f.empty {
+        outer.push(edge)
+        for s in f.first { outer.push(s) }
+    } else if f.at_end && !f.empty {
+        if f.last is .Some(s) {
+            outer.push(s)
+            outer.push(edge)
+        }
+    }
+    let literal: Option<bsed.hunt.Needle> = match f.literal {
+        .Some(t) => .Some(bsed.hunt.Needle.new(t))
+        .None => .None
+    }
+    let need: Option<bsed.hunt.Needle> = match f.need {
+        .Some(t) => .Some(bsed.hunt.Needle.new(t))
+        .None => .None
+    }
+    let sieve: Option<bsed.hunt.Sieve> = if f.empty { .None } else { bsed.hunt.Sieve.new(f.first) }
+    let r = Regex {
+        n, l, fold: o.fold, delim: o.delim, groups: p.groups, wordy: p.has_words, has_back: slow,
+        empty: f.empty, at_start: f.at_start, at_end: f.at_end, way: .Each, literal, need, sieve,
+        outer: if outer.len() > 1 { bsed.hunt.Sieve.new(outer) } else { .None },
+        line: bsed.auto.Auto.blank(), text: bsed.auto.Auto.blank(), scan: bsed.auto.Auto.blank(),
+        starts: bsed.auto.Auto.blank(), tail: bsed.auto.Auto.blank(), tracker: bsed.track.Tracker.blank(),
+        slow: bsed.slow.Slow.new(), found: Vec.filled(2 * (p.groups.to_u64() + 1), 0), has_found: false,
+        waste: 0, marks: [], marked: NO_SPAN,
+    }
+    r.way = r.choose()
+    r
+}
+
+priv fn Regex.choose(r: Regex) -> Way {
+    if r.literal.is_some() && !r.has_back { return .Literal }
+    let needed = if r.need is .Some(x) { x.odds } else { std.u64.MAX }
+    if r.has_back { return if needed < 50_000 { .Need } else { .Each } }
+    if r.at_start { return .Head }
+    if r.at_end { return .Tail }
+    let sieved = if r.sieve is .Some(x) { x.odds } else { std.u64.MAX }
+    // A line has to be found around the text that is needed, which takes longer than trying.
+    if needed < 50_000 && needed < sieved / 4 { return .Need }
+    if sieved < std.u64.MAX { return .Sieve }
+    if needed < 50_000 { return .Need }
+    if r.empty { .Each } else { .Scan }
+}
+
+/// Another for a different thread to use.
+pub fn Regex.fork(r: Regex) -> Regex { r.clone() }
+
+/// Forgets what is known about the text that was searched last.
+@inline(always)
+pub fn Regex.forget(mut r: Regex) { r.marked = NO_SPAN }
+
+@inline
+priv fn edge_of(delim: u8) -> u32 { delim.to_u32() }
+
+/// Finds the first match in the text `d[lo..hi]` that starts at `from` or later.
+pub fn Regex.search(mut r: Regex, d: [u8], lo: u64, hi: u64, from: u64, mut m: Span) -> bool needs { bsed.locale.C } requires lo <= from && from <= hi && hi <= d.len() {
+    r.has_found = false
+    if r.literal is .Some(x) && !r.has_back {
+        let c = bsed.hunt.FRESH
+        let p = x.next(d, from, hi, mut c)
+        if p == hi { return false }
+        m = Span { from: p, to: p + x.text.len() }
+        return true
+    }
+    if r.need is .Some(x) {
+        let c = bsed.hunt.FRESH
+        if x.next(d, from, hi, mut c) == hi { return false }
+    }
+    r.search_near(d, lo, hi, from, mut m)
+}
+
+/// The same, once it's known that the text has what every match needs.
+priv fn Regex.search_near(mut r: Regex, d: [u8], lo: u64, hi: u64, from: u64, mut m: Span) -> bool needs { bsed.locale.C } {
+    if r.has_back || (r.wordy && r.l.encoding == .Utf8 && std.bytes.find_non_ascii(d, lo, hi) < hi) {
+        return r.search_slowly(d, lo, hi, from, mut m)
+    }
+    if !r.text.ready { r.text.prepare(r.n, r.l, r.wordy, false, false, 256) }
+    if r.at_start && !r.n.multiline {
+        if from > lo { return false }
+        let end = r.text.longest(r.n, d, from, hi, .Edge)
+        m = Span { from, to: end }
+        return end != bsed.auto.NOWHERE
+    }
+    if r.at_end && !r.n.multiline {
+        if !r.tail.ready { r.tail.prepare(r.n, r.l, r.wordy, true, false, 256) }
+        let start = r.tail.earliest(r.n, d, lo, hi, from)
+        m = Span { from: start, to: hi }
+        return start != bsed.auto.NOWHERE
+    }
+    if r.marked.from != lo || r.marked.to != hi {
+        // Trying from likely places is fast, unless it keeps failing late.
+        let budget = 2 * (hi - from) + 64
+        let c = bsed.hunt.FRESH
+        let at = from
+        loop {
+            if r.sieve is .Some(s) { at = s.next(d, at, hi, mut c) }
+            if at >= hi && !r.empty { return false }
+            let end = r.text.longest(r.n, d, at, hi, if at == lo { .Edge } else { r.n.outside(r.text.side_of(d[at - 1])) })
+            if end != bsed.auto.NOWHERE {
+                m = Span { from: at, to: end }
+                return true
+            }
+            let spent = r.text.reach - at + 8
+            if spent > budget || r.sieve.is_none() { break }
+            budget -= spent
+            at += 1
+        }
+        if !r.starts.ready { r.starts.prepare(r.n, r.l, r.wordy, true, true, 256) }
+        r.starts.mark(r.n, d, lo, hi, from, mut r.marks)
+        r.marked = Span { from: lo, to: hi }
+    }
+    let at = next_mark(r.marks, from - lo, hi - lo)
+    if at == bsed.auto.NOWHERE { return false }
+    at += lo
+    let end = r.text.longest(r.n, d, at, hi, if at == lo { .Edge } else { r.n.outside(r.text.side_of(d[at - 1])) })
+    m = Span { from: at, to: end }
+    end != bsed.auto.NOWHERE
+}
+
+/// The first position from `from` to `to` that has a mark.
+priv fn next_mark(marks: Vec<u64>, from: u64, to: u64) -> u64 {
+    let w = from / 64
+    let x = marks[w] & (std.u64.MAX << (from % 64))
+    while x == 0 {
+        w += 1
+        if w > to / 64 { return bsed.auto.NOWHERE }
+        x = marks[w]
+    }
+    let at = w * 64 + x.trailing_zeros()
+    if at > to { bsed.auto.NOWHERE } else { at }
+}
+
+@cold
+priv fn Regex.search_slowly(mut r: Regex, d: [u8], lo: u64, hi: u64, from: u64, mut m: Span) -> bool needs { bsed.locale.C } {
+    if r.at_start && !r.n.multiline && from > lo { return false }
+    if !r.slow.find(r.n, r.l, r.fold, d, lo, hi, from, r.has_back, mut r.found) { return false }
+    r.has_found = true
+    m = Span { from: r.found[0], to: r.found[1] }
+    true
+}
+
+/// Where the groups are of a match that was just found in the text `d[lo..hi]`: `out[2 * i]` and
+/// `out[2 * i + 1]` for group `i`, or [[bsed.auto.NOWHERE]].
+pub fn Regex.track(mut r: Regex, d: [u8], lo: u64, hi: u64, m: Span, mut out: Vec<u64>) needs { bsed.locale.C } {
+    let count = 2 * (r.groups.to_u64() + 1)
+    while out.len() < count { out.push(0) }
+    out.truncate(count)
+    if r.has_found {
+        for i in 0..count { out[i] = r.found[i] }
+        return
+    }
+    if !r.tracker.is_ready() { r.tracker.prepare(r.n, r.l, r.wordy) }
+    if r.tracker.track(r.n, d, lo, hi, m.from, m.to, mut out) { return }
+    let _ = r.slow.find(r.n, r.l, r.fold, d, lo, hi, m.from, r.has_back, mut out)
+}
+
+/// Where the line around `at` starts.
+@inline
+pub fn line_start(d: [u8], at: u64, delim: u8) -> u64 {
+    match std.bytes.rfind_byte(d[..at], delim) {
+        .Some(i) => i + 1
+        .None => 0
+    }
+}
+
+/// Finds the first match at `from` or later among the lines of `d[..to]`, each of which has an end.
+/// `from` can be inside a line, and then a match can be in the rest of it.
+pub fn Regex.next(mut r: Regex, d: [u8], from: u64, to: u64, mut c: bsed.hunt.Cursor, mut m: Span) -> bool needs { bsed.locale.C } requires from <= to && to <= d.len() {
+    r.has_found = false
+    match r.way {
+        .Literal => {
+            let .Some(x) = r.literal else { return false }
+            let p = x.next(d, from, to, mut c)
+            if p == to { return false }
+            m = Span { from: p, to: p + x.text.len() }
+            true
+        }
+        .Sieve => r.next_sieved(d, from, to, mut c, mut m)
+        .Head => r.next_head(d, from, to, mut c, mut m)
+        .Tail => r.next_tail(d, from, to, mut c, mut m)
+        _ => r.next_line(d, from, to, mut c, mut m)
+    }
+}
+
+/// Looks for a line that might have a match, then in that line.
+priv fn Regex.next_line(mut r: Regex, d: [u8], from: u64, to: u64, mut c: bsed.hunt.Cursor, mut m: Span) -> bool needs { bsed.locale.C } {
+    let at = from
+    while at < to {
+        let p = at
+        if r.way == .Need {
+            let .Some(x) = r.need else { return false }
+            p = x.next(d, at, to, mut c)
+            if p == to { return false }
+        } else if r.way == .Scan {
+            if !r.scan.ready { r.scan.prepare(r.n, r.l, r.wordy, false, true, edge_of(r.delim)) }
+            p = r.scan.first_end(r.n, d, at, to, if at == 0 { .Edge } else { r.n.outside(r.scan.side_of(d[at - 1])) })
+            if p == bsed.auto.NOWHERE { return false }
+        }
+        let lo = if p > 0 && d[p - 1] == r.delim { p } else { line_start(d, p, r.delim) }
+        let hi = std.bytes.find_byte(d, p, to, r.delim)
+        if r.search_near(d, lo, hi, std.num.max(lo, at), mut m) { return true }
+        at = hi + 1
+    }
+    false
+}
+
+priv fn Regex.next_sieved(mut r: Regex, d: [u8], from: u64, to: u64, mut c: bsed.hunt.Cursor, mut m: Span) -> bool needs { bsed.locale.C } {
+    if !r.line.ready { r.line.prepare(r.n, r.l, r.wordy, false, false, edge_of(r.delim)) }
+    let at = from
+    loop {
+        let .Some(s) = r.sieve else { return false }
+        let p = s.next(d, at, to, mut c)
+        if p == to { return false }
+        let end = r.line.longest(r.n, d, p, to, if p == 0 { .Edge } else { r.n.outside(r.line.side_of(d[p - 1])) })
+        if end < bsed.auto.UNSURE {
+            m = Span { from: p, to: end }
+            return true
+        }
+        let spent = r.line.reach - p + 8
+        let gained = 2 * (p - at)
+        r.waste = if r.waste + spent > gained { r.waste + spent - gained } else { 0 }
+        at = p + 1
+        if end == bsed.auto.NOWHERE && r.waste < 4096 { continue }
+        // This isn't working out. Take the line as a whole, and if it's no exception, all lines.
+        if end == bsed.auto.NOWHERE {
+            r.waste = 0
+            r.way = if r.need.is_some() { .Need } else { .Scan }
+            c = bsed.hunt.FRESH
+            return r.next_line(d, at, to, mut c, mut m)
+        }
+        let hi = std.bytes.find_byte(d, p, to, r.delim)
+        if r.search_near(d, line_start(d, p, r.delim), hi, p, mut m) { return true }
+        at = hi + 1
+        if at >= to { return false }
+    }
+}
+
+/// For patterns that only match at the start of a line.
+priv fn Regex.next_head(mut r: Regex, d: [u8], from: u64, to: u64, mut c: bsed.hunt.Cursor, mut m: Span) -> bool needs { bsed.locale.C } {
+    if !r.line.ready { r.line.prepare(r.n, r.l, r.wordy, false, false, edge_of(r.delim)) }
+    let at = from
+    while at < to {
+        if at > 0 && d[at - 1] != r.delim {
+            at = std.bytes.find_byte(d, at, to, r.delim) + 1
+            continue
+        }
+        let end = r.line.longest(r.n, d, at, to, .Edge)
+        if end < bsed.auto.UNSURE {
+            m = Span { from: at, to: end }
+            return true
+        }
+        if end == bsed.auto.UNSURE {
+            let hi = std.bytes.find_byte(d, at, to, r.delim)
+            if r.search_slowly(d, at, hi, at, mut m) { return true }
+            at = hi + 1
+            continue
+        }
+        match r.outer {
+            .Some(s) => {
+                let p = s.next(d, at, to, mut c)
+                if p == to { return false }
+                at = p + 1
+            }
+            .None => at = std.bytes.find_byte(d, at, to, r.delim) + 1
+        }
+    }
+    false
+}
+
+/// For patterns that only match at the end of a line.
+priv fn Regex.next_tail(mut r: Regex, d: [u8], from: u64, to: u64, mut c: bsed.hunt.Cursor, mut m: Span) -> bool needs { bsed.locale.C } {
+    if !r.tail.ready { r.tail.prepare(r.n, r.l, r.wordy, true, false, 256) }
+    let at = from
+    while at < to {
+        let hi = match r.outer {
+            .Some(s) => {
+                let p = s.next(d, at, to, mut c)
+                if p == to { return false }
+                p + 1
+            }
+            .None => std.bytes.find_byte(d, at, to, r.delim)
+        }
+        let lo = line_start(d, hi, r.delim)
+        let start = r.tail.earliest(r.n, d, lo, hi, std.num.max(lo, at))
+        if start < bsed.auto.UNSURE {
+            m = Span { from: start, to: hi }
+            return true
+        }
+        if start == bsed.auto.UNSURE && r.search_slowly(d, lo, hi, std.num.max(lo, at), mut m) { return true }
+        at = hi + 1
+    }
+    false
+}

@@ -1,0 +1,232 @@
+/// Finding places worth a look, 32 bytes at a time.
+namespace bsed.hunt
+
+/// Bytes of a buffer already looked at together: `mask` has a bit for each find from `base` on.
+/// Only good for as long as the buffer stays as it is.
+@derive(Copy)
+pub struct Cursor { priv base: u64, priv mask: u32 }
+
+/// Far from any position, even after wrapping around.
+const FAR: u64 = 1 << 63
+
+pub const FRESH: Cursor = Cursor { base: FAR, mask: 0 }
+
+/// How many bytes are looked at together.
+const STRIDE: u64 = 32
+
+/// How often a byte turns up in a thousand, roughly, in prose, code and logs.
+pub fn share(b: u8) -> u64 {
+    if b >= 'a' && b <= 'z' { return LETTERS[(b - 'a').to_u64()].to_u64() }
+    if b >= '0' && b <= '9' { return 20 }
+    if b >= 'A' && b <= 'Z' { return 5 }
+    match b {
+        ' ' => 150
+        '.' => 15
+        ',' | '-' | '/' => 12
+        ':' | '"' | '\t' | '\n' => 10
+        '_' | '=' => 8
+        _ => if b >= 0x80 { 3 } else if b < ' ' { 1 } else { 4 }
+    }
+}
+
+const LETTERS: [u8; 26] = [70, 14, 30, 35, 100, 20, 18, 40, 60, 2, 8, 40, 25, 60, 60, 20, 2, 55, 55, 75, 28, 10, 15, 4, 15, 2]
+
+/// A text to look for.
+pub struct Needle {
+    pub text: Vec<u8>
+    /// Offsets of two rare bytes in it, the same if it has only one.
+    k1: u64
+    k2: u64
+    /// Its first bytes, at most eight, and which bits those are.
+    head: u64
+    bits: u64
+    /// How often it's likely to turn up, in a million bytes.
+    pub odds: u64
+}
+
+pub fn Needle.new(text: [u8]) -> Needle requires text.len() > 0 {
+    let m = text.len()
+    let k1: u64 = 0
+    for i in 1..m { if share(text[i]) < share(text[k1]) { k1 = i } }
+    let k2 = k1
+    for i in 0..m { if i != k1 && (k2 == k1 || share(text[i]) < share(text[k2])) { k2 = i } }
+    let head: u64 = 0
+    let n = std.num.min(m, 8)
+    for i in 0..n { head |= text[i].to_u64() << (8 * i) }
+    let odds = share(text[k1]) * 1000
+    if m > 1 { odds = odds * share(text[k2]) / 1000 }
+    for i in 0..m { if i != k1 && i != k2 { odds = odds / 4 } }
+    let own: Vec<u8> = []
+    own.push_bytes(text)
+    Needle { text: own, k1, k2, head, bits: if n == 8 { std.u64.MAX } else { (1u64 << (8 * n)) - 1 }, odds }
+}
+
+@inline(always) @overflow(wrap)
+priv fn Needle.is_at(n: Needle, d: [u8], at: u64) -> bool {
+    let m = n.text.len()
+    if at + m > d.len() { return false }
+    if at + 8 > d.len() { return std.bytes.eq(d[at..at + m], n.text) }
+    if (std.bytes.load_u64_le(d, at) ^ n.head) & n.bits != 0 { return false }
+    m <= 8 || std.bytes.eq(d[at + 8..at + m], n.text.view_of()[8..])
+}
+
+/// Where the text is next in `d[from..to]`, or `to`.
+@overflow(wrap)
+pub fn Needle.next(n: Needle, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64 requires from <= to && to <= d.len() {
+    let m = n.text.len()
+    if to - from < m { return to }
+    let last = to - m
+    let base = c.base
+    let mask: u32 = 0
+    if from - base < STRIDE { mask = c.mask & (std.u32.MAX << (from - base).to_u32()) } else { base = from - STRIDE }
+    let a = std.simd.u8x32.splat(n.text[n.k1])
+    let b = std.simd.u8x32.splat(n.text[n.k2])
+    let k1 = n.k1
+    let k2 = n.k2
+    loop {
+        while mask != 0 {
+            let p = base + mask.trailing_zeros().to_u64()
+            if p > last { return to }
+            if n.is_at(d, p) {
+                c.base = base
+                c.mask = mask
+                return p
+            }
+            mask &= mask - 1
+        }
+        base += STRIDE
+        // Most blocks have nothing.
+        while base + 2 * STRIDE + m <= d.len() && base <= last {
+            let x = (std.simd.u8x32.load_slice(d, base + k1) == a) & (std.simd.u8x32.load_slice(d, base + k2) == b)
+            let y = (std.simd.u8x32.load_slice(d, base + STRIDE + k1) == a) & (std.simd.u8x32.load_slice(d, base + STRIDE + k2) == b)
+            if (x | y).any() {
+                mask = x.bitmask()
+                if mask == 0 {
+                    base += STRIDE
+                    mask = y.bitmask()
+                }
+                break
+            }
+            base += 2 * STRIDE
+        }
+        if mask != 0 { continue }
+        if base > last { return to }
+        // Close to the end of the buffer.
+        while base <= last {
+            if n.is_at(d, base) {
+                c.base = FAR
+                return base
+            }
+            base += 1
+        }
+        return to
+    }
+}
+
+/// Up to three sets that bytes in a row have to be in.
+pub struct Sieve {
+    count: u64
+    sets: [[u64; 4]; 3]
+    lo: [simd<u8, 32>; 3]
+    hi: [simd<u8, 32>; 3]
+    /// How often it finds something, in a million bytes.
+    pub odds: u64
+}
+
+/// Of `sets`, uses as many as are useful. None if there aren't any.
+pub fn Sieve.new(sets: Vec<[u64; 4]>) -> Option<Sieve> {
+    let zero = std.simd.u8x32.splat(0)
+    let s = Sieve { count: 0, sets: [[0; 4]; 3], lo: [zero; 3], hi: [zero; 3], odds: 1_000_000 }
+    for set in sets {
+        if s.count == 3 { break }
+        let (lo, hi) = nibbles(set)
+        s.sets[s.count] = set
+        s.lo[s.count] = std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(lo))
+        s.hi[s.count] = std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(hi))
+        s.count += 1
+        let part: u64 = 0
+        for b in 0..256u64 { if has(set, b.to_u8()) { part += share(b.to_u8()) } }
+        s.odds = s.odds * std.num.min(part, 1000) / 1000
+    }
+    if s.count == 0 { .None } else { .Some(s) }
+}
+
+@inline(always)
+priv fn has(s: [u64; 4], b: u8) -> bool { s[(b >> 6).to_u64()] >> (b & 63) & 1 == 1 }
+
+/// Tables such that `lo[b & 15] & hi[b >> 4]` isn't 0 for any byte of the set, and is for most
+/// others.
+priv fn nibbles(set: [u64; 4]) -> ([u8; 16], [u8; 16]) {
+    let lo: [u8; 16] = [0; 16]
+    let hi: [u8; 16] = [0; 16]
+    let rows: Vec<u16> = []
+    for h in 0..16u64 {
+        let row: u16 = 0
+        for i in 0..16u64 { if has(set, (h * 16 + i).to_u8()) { row |= 1u16 << i.to_u16() } }
+        if row == 0 { continue }
+        let k = rows.len()
+        for j in 0..rows.len() { if rows[j] == row { k = j } }
+        if k == rows.len() { rows.push(row) }
+        // With more than eight kinds of rows, some have to share a bit.
+        let bit = 1u8 << (k & 7).to_u8()
+        hi[h] |= bit
+        for i in 0..16u64 { if row >> i.to_u16() & 1 == 1 { lo[i] |= bit } }
+    }
+    (lo, hi)
+}
+
+@inline(always)
+priv fn Sieve.passes(s: Sieve, d: [u8], at: u64) -> bool {
+    if at + s.count > d.len() { return false }
+    has(s.sets[0], d[at]) && (s.count < 2 || has(s.sets[1], d[at + 1])) && (s.count < 3 || has(s.sets[2], d[at + 2]))
+}
+
+@inline(always)
+priv fn misses(lo: simd<u8, 32>, hi: simd<u8, 32>, v: simd<u8, 32>) -> simd<bool, 32> {
+    let low = std.simd.u8x32.swizzle(lo, v & std.simd.u8x32.splat(15))
+    let high = std.simd.u8x32.swizzle(hi, v >> std.simd.u8x32.splat(4))
+    (low & high) == std.simd.u8x32.splat(0)
+}
+
+@inline(always) @overflow(wrap)
+priv fn Sieve.block(s: Sieve, d: [u8], at: u64) -> u32 {
+    let m = misses(s.lo[0], s.hi[0], std.simd.u8x32.load_slice(d, at))
+    if s.count > 1 { m = m | misses(s.lo[1], s.hi[1], std.simd.u8x32.load_slice(d, at + 1)) }
+    if s.count > 2 { m = m | misses(s.lo[2], s.hi[2], std.simd.u8x32.load_slice(d, at + 2)) }
+    ~m.bitmask()
+}
+
+/// The next place in `d[from..to]` where bytes pass, or `to`.
+@overflow(wrap)
+pub fn Sieve.next(s: Sieve, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64 requires from <= to && to <= d.len() {
+    let base = c.base
+    let mask: u32 = 0
+    if from - base < STRIDE { mask = c.mask & (std.u32.MAX << (from - base).to_u32()) } else { base = from - STRIDE }
+    loop {
+        while mask != 0 {
+            let p = base + mask.trailing_zeros().to_u64()
+            if p >= to { return to }
+            if s.passes(d, p) {
+                c.base = base
+                c.mask = mask
+                return p
+            }
+            mask &= mask - 1
+        }
+        base += STRIDE
+        while base < to && base + STRIDE + 2 <= d.len() {
+            mask = s.block(d, base)
+            if mask != 0 { break }
+            base += STRIDE
+        }
+        if mask != 0 { continue }
+        while base < to {
+            if s.passes(d, base) {
+                c.base = FAR
+                return base
+            }
+            base += 1
+        }
+        return to
+    }
+}

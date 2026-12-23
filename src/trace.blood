@@ -1,0 +1,170 @@
+/// `--debug`: the script the way it was understood.
+namespace bsed.trace
+
+/// Adds a text with everything visible.
+pub fn push_visible(d: [u8], mut out: std.bytes.Bytes) {
+    for c in d {
+        if c == '/' {
+            out.push_str("\\/")
+        } else { bsed.show.push(c, mut out) }
+    }
+}
+
+priv fn push_pattern(s: bsed.script.Script, which: u32, mut out: std.bytes.Bytes) {
+    out.push_byte('/')
+    if which != bsed.script.AGAIN { push_visible(s.sources[which.to_u64()].text.view_of(), mut out) }
+    out.push_byte('/')
+}
+
+priv fn push_address(s: bsed.script.Script, which: u32, mut out: std.bytes.Bytes) {
+    push_pattern(s, which, mut out)
+    if which == bsed.script.AGAIN { return }
+    if s.sources[which.to_u64()].fold { out.push_byte('I') }
+    if s.sources[which.to_u64()].multiline { out.push_byte('M') }
+}
+
+priv fn code_of(t: bsed.script.Turn) -> str {
+    match t {
+        .Keep => "\\E"
+        .Upper => "\\U"
+        .Lower => "\\L"
+        .NextUpper => "\\u"
+        .NextLower => "\\l"
+    }
+}
+
+priv fn push_edit(s: bsed.script.Script, e: bsed.script.Edit, mut out: std.bytes.Bytes) {
+    out.push_byte('s')
+    push_pattern(s, e.regex, mut out)
+    // A change of case shows once there is something it's for.
+    let keep: bsed.script.Turn = .Keep
+    let once: bsed.script.Turn = .Keep
+    let shown = (keep, once)
+    for p in e.parts {
+        if !p.text.is_empty() || p.group.is_some() {
+            if shown.0 != keep || shown.1 != once {
+                if once != .Keep { out.push_str(code_of(once)) }
+                if keep != .Keep || once == .Keep { out.push_str(code_of(keep)) }
+                shown = (keep, once)
+            }
+            once = .Keep
+        }
+        out.push_bytes(p.text.view_of())
+        if p.group is .Some(g) {
+            if g == 0 { out.push_byte('&') } else {
+                out.push_byte('\\')
+                out.push_u64(g.to_u64())
+            }
+        }
+        if p.turn is .Some(t) {
+            if t == .NextUpper || t == .NextLower { once = t } else {
+                keep = t
+                once = .Keep
+            }
+        }
+    }
+    out.push_byte('/')
+    if e.regex != bsed.script.AGAIN {
+        if s.sources[e.regex.to_u64()].fold { out.push_byte('i') }
+        if s.sources[e.regex.to_u64()].multiline { out.push_byte('m') }
+    }
+    if e.run { out.push_byte('e') }
+    if e.every { out.push_byte('g') }
+    if e.print != .No { out.push_byte('p') }
+    if e.number > 1 { out.push_u64(e.number) }
+    if e.output is .Some(o) {
+        out.push_byte('w')
+        out.push_bytes(s.outputs[o].view_of())
+    }
+}
+
+/// Adds one command.
+pub fn push_command(s: bsed.script.Script, i: u64, mut out: std.bytes.Bytes) {
+    let c = s.commands[i]
+    match c.from {
+        .Always => {}
+        .Line { n } => out.push_u64(n)
+        .Step { first, by } => {
+            out.push_u64(first)
+            out.push_byte('~')
+            out.push_u64(by)
+        }
+        .Last => out.push_byte('$')
+        .Match { which } => push_address(s, which, mut out)
+    }
+    if !(c.to is .Nowhere) { out.push_byte(',') }
+    match c.to {
+        .Nowhere => {}
+        .Line { n } => out.push_u64(n)
+        .Step { first, by } => {
+            out.push_u64(first)
+            out.push_byte('~')
+            out.push_u64(by)
+        }
+        .More { n } => {
+            out.push_byte('+')
+            out.push_u64(n)
+        }
+        .Multiple { n } => {
+            out.push_byte('~')
+            out.push_u64(n)
+        }
+        .Last => out.push_byte('$')
+        .Match { which } => push_address(s, which, mut out)
+    }
+    if c.negated { out.push_byte('!') }
+    if !(c.from is .Always) || c.negated { out.push_byte(' ') }
+    match c.name {
+        's' => push_edit(s, s.edits[c.which], mut out)
+        'y' => {
+            out.push_str("y/")
+            out.push_bytes(s.maps[c.which].from.view_of())
+            out.push_byte('/')
+            out.push_bytes(s.maps[c.which].to.view_of())
+            out.push_byte('/')
+        }
+        'a' | 'i' | 'c' => {
+            out.push_byte(c.name)
+            out.push_byte('\\')
+            out.push_bytes(c.text.view_of())
+        }
+        ':' | 'w' | 'W' => {
+            out.push_byte(c.name)
+            out.push_bytes(c.text.view_of())
+        }
+        'e' => {
+            out.push_str("e ")
+            out.push_bytes(c.text.view_of())
+        }
+        _ => {
+            out.push_byte(c.name)
+            if !c.text.is_empty() {
+                out.push_byte(' ')
+                out.push_bytes(c.text.view_of())
+            }
+            if c.number is .Some(n) && c.name != 'r' {
+                out.push_byte(' ')
+                out.push_u64(n)
+            }
+        }
+    }
+    out.push_byte('\n')
+}
+
+/// How deep in blocks command `i` is.
+pub fn depth_of(s: bsed.script.Script, i: u64) -> u64 {
+    let depth: u64 = 0
+    for j in 0..i {
+        if s.commands[j].name == '{' && s.commands[j].target > i { depth += 1 }
+    }
+    depth
+}
+
+/// Adds the whole script.
+pub fn push_script(s: bsed.script.Script, mut out: std.bytes.Bytes) {
+    out.push_str("SED PROGRAM:\n")
+    for i in 0..s.commands.len() {
+        for _ in 0..depth_of(s, i) + 1 { out.push_str("  ") }
+        push_command(s, i, mut out)
+    }
+}

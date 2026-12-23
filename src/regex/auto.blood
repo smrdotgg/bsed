@@ -1,0 +1,614 @@
+/// Deterministic automata, built as texts ask for them.
+///
+/// A forward automaton knows, after some bytes, every state of the graph a match could be in. A
+/// backward one reads from a match's end and knows every state from which that end can be reached.
+/// Either finds its next state in a table, one lookup per byte.
+///
+/// Characters of several bytes are taken apart in the middle of a state: a tail is what is left of
+/// one, with the bits seen so far. The C library is asked about the character once it's whole, so
+/// only for characters that texts really have.
+namespace bsed.auto
+
+/// Table entries. Below `SURE` an entry is where the next state's row starts.
+pub const DEAD: u32 = 0x8000_0000
+/// Whether a byte is part of a word depends on others.
+pub const STRANGE: u32 = 0x8000_0001
+const UNKNOWN: u32 = 0xFFFF_FFFF
+/// A match depends on what comes next.
+pub const PERHAPS: u32 = 0x4000_0000
+/// There is a match here.
+pub const SURE: u32 = 0x2000_0000
+pub const ROW: u32 = 0x1FFF_FFFF
+
+/// Items at least this big are tails.
+const TAIL: u32 = 1 << 24
+
+/// When the table has this many entries, it starts over.
+const FULL: u64 = 1 << 21
+
+/// Part of a character that a set takes. Going forward, `node` takes it, `need` bytes are to come
+/// and the next is in a range that `kind` tells. Going backward, `need` bytes came already and
+/// `kind` tells the range of the last.
+@derive(Copy)
+priv struct Tail { node: u32, need: u32, kind: u32, bits: u32 }
+
+pub struct Auto {
+    /// It has been made for a pattern.
+    pub ready: bool
+    /// It reads from the end.
+    pub back: bool
+    /// Matches begin anywhere, or end anywhere if it reads from the end.
+    pub floating: bool
+    /// A byte that ends the text, or 256.
+    edge: u32
+    l: bsed.locale.Locale
+    /// It has to know which bytes are parts of words, and can't tell for all.
+    puzzled: bool
+    sides: [bsed.nfa.Side; 256]
+    pub classes: [u8; 256]
+    pub width: u32
+    pub table: Vec<u32>
+    /// By state, for each side: whether a match ends (or begins) here if that is next (or before).
+    pub hits: Vec<u8>
+    /// By state: the side its bytes left behind.
+    pub side: Vec<bsed.nfa.Side>
+    /// By state: where its items start in `items`.
+    bounds: Vec<u32>
+    items: Vec<u32>
+    /// By state: another with the same hash.
+    twin: Vec<u32>
+    known: Map<u64, u32>
+    tails: Vec<Tail>
+    known_tails: Map<u64, u32>
+    /// The first state after each side.
+    starts: [u32; 4]
+    /// Changes when the table starts over.
+    pub age: u64
+    seen: Vec<u32>
+    stamp: u32
+    stack: Vec<u32>
+    fresh: Vec<u32>
+    /// How far the last attempt at a match read.
+    pub reach: u64
+}
+
+const SIDES: [bsed.nfa.Side; 4] = [.Edge, .Newline, .Word, .Other]
+
+@inline
+priv fn index_of(s: bsed.nfa.Side) -> u64 {
+    match s {
+        .Edge => 0
+        .Newline => 1
+        .Word => 2
+        .Other => 3
+    }
+}
+
+/// One that isn't for any pattern yet.
+pub fn Auto.blank() -> Auto {
+    Auto {
+        ready: false, back: false, floating: false, edge: 256, l: bsed.locale.Locale { encoding: .Ascii }, puzzled: false,
+        sides: [.Other; 256], classes: [0; 256], width: 1,
+        table: [], hits: [], side: [], bounds: [], items: [], twin: [], known: Map.new(), tails: [], known_tails: Map.new(),
+        starts: [UNKNOWN; 4], age: 0, seen: [], stamp: 0, stack: [], fresh: [], reach: 0,
+    }
+}
+
+/// Makes a blank automaton one for `n`.
+@cold
+pub fn Auto.prepare(mut a: Auto, n: bsed.nfa.Nfa, l: bsed.locale.Locale, wordy: bool, back: bool, floating: bool, edge: u32) needs { bsed.locale.C } {
+    a.ready = true
+    a.back = back
+    a.floating = floating
+    a.edge = edge
+    a.l = l
+    a.puzzled = wordy && l.encoding == .Utf8
+    a.bounds.push(0)
+    a.seen = Vec.filled(n.states.len(), 0)
+    if n.has_conditions {
+        for b in 0..256u64 {
+            let one: [u8; 1] = [b.to_u8()]
+            if b == n.newline.to_u64() { a.sides[b] = .Newline } else if wordy && l.is_word(l.char_at(one, 0, 1).code) { a.sides[b] = .Word }
+        }
+        if edge < 256 { a.sides[edge.to_u64()] = .Edge }
+    }
+    a.classify(n)
+}
+
+/// Bytes that every state treats alike share a column.
+priv fn Auto.classify(mut a: Auto, n: bsed.nfa.Nfa) {
+    // What tells bytes apart, folded into one number each.
+    let marks: [u64; 256] = [0; 256]
+    let single: [bool; 256] = [false; 256]
+    let all = false
+    let some = false
+    let used: Vec<bool> = Vec.filled(n.sets.len(), false)
+    for s in n.states {
+        if s.op == .Byte { single[s.arg.to_u64()] = true }
+        if s.op == .Set { used[s.arg.to_u64()] = true }
+    }
+    for i in 0..n.sets.len() {
+        if !used[i] { continue }
+        if n.sets[i].wide { if n.sets[i].all { all = true } else { some = true } }
+        for b in 0..256u64 { marks[b] = mix(marks[b], if n.sets[i].has_byte(b.to_u8()) { 1 } else { 0 }) }
+    }
+    for b in 0..256u64 {
+        marks[b] = mix(marks[b], index_of(a.sides[b]))
+        if single[b] || b == a.edge { marks[b] = mix(marks[b], b + 1) }
+        if b >= 0x80 && (some || a.puzzled) { marks[b] = mix(marks[b], b + 1000) } else if b >= 0x80 && all { marks[b] = mix(marks[b], range_of(b)) }
+    }
+    let next: u32 = 0
+    for b in 0..256u64 {
+        let c = next
+        for e in 0..b { if marks[e] == marks[b] { c = a.classes[e].to_u32() } }
+        a.classes[b] = c.to_u8()
+        if c == next { next += 1 }
+    }
+    a.width = next
+}
+
+@overflow(wrap)
+priv fn mix(h: u64, x: u64) -> u64 {
+    let y = (h ^ x) * 0x9E37_79B9_7F4A_7C15
+    y ^ (y >> 29)
+}
+
+/// The ranges in which UTF-8 treats bytes alike.
+priv fn range_of(b: u64) -> u64 {
+    let ends: [u64; 13] = [0x90, 0xA0, 0xC0, 0xC2, 0xE0, 0xE1, 0xED, 0xEE, 0xF0, 0xF1, 0xF4, 0xF5, 0x100]
+    for i in 0..13 { if b < ends[i] { return i + 2000 } }
+    0
+}
+
+/// Forgets every state.
+priv fn Auto.forget(mut a: Auto) {
+    a.table.clear()
+    a.hits.clear()
+    a.side.clear()
+    a.bounds.clear()
+    a.bounds.push(0)
+    a.items.clear()
+    a.twin.clear()
+    a.known = Map.new()
+    a.tails.clear()
+    a.known_tails = Map.new()
+    a.starts = [UNKNOWN; 4]
+    a.age += 1
+}
+
+/// Whether it's time to forget. Only before states are looked at.
+@inline
+pub fn Auto.tidy(mut a: Auto) { if a.table.len() > FULL { a.forget() } }
+
+@inline(always)
+pub fn Auto.side_of(a: Auto, b: u8) -> bsed.nfa.Side { a.sides[b.to_u64()] }
+
+@inline(always)
+pub fn Auto.is_hit(a: Auto, s: u32, side: bsed.nfa.Side) -> bool {
+    s & SURE != 0 || (s & PERHAPS != 0 && a.hits[((s & ROW) / a.width).to_u64()] >> index_of(side).to_u8() & 1 == 1)
+}
+
+/// The state before anything is read, given what is on the other side.
+@inline
+pub fn Auto.start(mut a: Auto, n: bsed.nfa.Nfa, side: bsed.nfa.Side) -> u32 needs { bsed.locale.C } {
+    let s = a.starts[index_of(side)]
+    if s != UNKNOWN { s } else { a.first(n, side) }
+}
+
+@cold
+priv fn Auto.first(mut a: Auto, n: bsed.nfa.Nfa, side: bsed.nfa.Side) -> u32 needs { bsed.locale.C } {
+    a.begin()
+    if a.back { a.fresh.push(0) } else { a.reach(n, n.start, side, .None) }
+    let s = a.settle(n, side)
+    a.starts[index_of(side)] = s
+    s
+}
+
+/// The state after one more byte.
+@cold
+pub fn Auto.step(mut a: Auto, n: bsed.nfa.Nfa, state: u32, b: u8) -> u32 needs { bsed.locale.C } {
+    let from = state & ROW
+    let at = from.to_u64() + a.classes[b.to_u64()].to_u64()
+    let known = a.table[at]
+    if known != UNKNOWN { return known }
+    let to = a.work_out(n, (from / a.width).to_u64(), b)
+    a.table[at] = to
+    to
+}
+
+priv fn Auto.begin(mut a: Auto) {
+    a.fresh.clear()
+    a.stamp += 1
+    if a.stamp == std.u32.MAX {
+        for x in mut a.seen { x = 0 }
+        a.stamp = 1
+    }
+}
+
+priv fn Auto.work_out(mut a: Auto, n: bsed.nfa.Nfa, s: u64, b: u8) -> u32 needs { bsed.locale.C } {
+    if a.puzzled && b >= 0x80 { return STRANGE }
+    let side = a.sides[b.to_u64()]
+    let old = a.side[s]
+    let i = a.bounds[s].to_u64()
+    let end = a.bounds[s + 1].to_u64()
+    if b == a.edge {
+        if !a.floating { return DEAD }
+        a.begin()
+        if a.back { a.fresh.push(0) } else { a.reach(n, n.start, .Edge, .None) }
+        return a.settle(n, .Edge)
+    }
+    if a.back {
+        a.begin()
+        while i < end {
+            a.lead(n, a.items[i], side, old)
+            i += 1
+        }
+        if a.floating { a.lead(n, 0, side, old) }
+        let states = std.mem.take(mut a.fresh)
+        a.begin()
+        for x in states { a.untake(n, x, b) }
+        return a.settle(n, side)
+    }
+    a.begin()
+    while i < end {
+        let x = a.items[i]
+        if x < TAIL && n.states[x.to_u64()].op == .Assert { a.reach(n, x, old, .Some(side)) } else { a.fresh.push(x) }
+        i += 1
+    }
+    let states = std.mem.take(mut a.fresh)
+    a.begin()
+    for x in states { a.take(n, x, b, side) }
+    if a.floating { a.reach(n, n.start, n.outside(side), .None) }
+    a.settle(n, side)
+}
+
+/// Adds every state that `x` leads to without taking anything. Conditions that depend on what
+/// comes next stay as they are, unless that is known.
+priv fn Auto.reach(mut a: Auto, n: bsed.nfa.Nfa, x: u32, prev: bsed.nfa.Side, next: Option<bsed.nfa.Side>) {
+    a.stack.push(x)
+    while a.stack.try_pop() is .Some(y) {
+        // Resolving a condition may come by it again.
+        if a.seen[y.to_u64()] == a.stamp { continue }
+        a.seen[y.to_u64()] = a.stamp
+        let s = n.states[y.to_u64()]
+        match s.op {
+            .Split => {
+                a.stack.push(s.alt)
+                a.stack.push(s.next)
+            }
+            .Open | .Close | .CloseMaybe => a.stack.push(s.next)
+            .Assert => {
+                match next {
+                    .Some(k) => if bsed.nfa.holds(s.arg, prev, k, n.multiline) { a.stack.push(s.next) }
+                    .None => {
+                        let can: u64 = 0
+                        for k in SIDES { if bsed.nfa.holds(s.arg, prev, k, n.multiline) { can += 1 } }
+                        if can == 4 { a.stack.push(s.next) } else if can > 0 { a.fresh.push(y) }
+                    }
+                }
+            }
+            _ => a.fresh.push(y)
+        }
+    }
+}
+
+/// Adds where item `x` goes with byte `b`.
+priv fn Auto.take(mut a: Auto, n: bsed.nfa.Nfa, x: u32, b: u8, side: bsed.nfa.Side) needs { bsed.locale.C } {
+    if x >= TAIL {
+        let t = a.tails[(x - TAIL).to_u64()]
+        if !fits(t.kind, b) { return }
+        let bits = (t.bits << 6) | (b & 0x3F).to_u32()
+        let s = n.states[t.node.to_u64()]
+        let all = n.sets[s.arg.to_u64()].all
+        if t.need > 1 {
+            a.fresh.push(a.tail(Tail { node: t.node, need: t.need - 1, kind: 0, bits: if all { 0 } else { bits } }))
+        } else if all || n.sets[s.arg.to_u64()].has(a.l, bits) { a.reach(n, s.next, side, .None) }
+        return
+    }
+    let s = n.states[x.to_u64()]
+    if s.op == .Byte {
+        if s.arg == b { a.reach(n, s.next, side, .None) }
+        return
+    }
+    if s.op != .Set { return }
+    if n.sets[s.arg.to_u64()].has_byte(b) {
+        a.reach(n, s.next, side, .None)
+        return
+    }
+    if b < 0xC2 || b > 0xF4 || !n.sets[s.arg.to_u64()].wide { return }
+    let need: u32 = if b < 0xE0 { 1 } else if b < 0xF0 { 2 } else { 3 }
+    let kind: u32 = if b == 0xE0 { 1 } else if b == 0xED { 2 } else if b == 0xF0 { 3 } else if b == 0xF4 { 4 } else { 0 }
+    let bits = b.to_u32() & (0x3F >> need)
+    a.fresh.push(a.tail(Tail { node: x, need, kind, bits: if n.sets[s.arg.to_u64()].all { 0 } else { bits } }))
+}
+
+/// Whether a byte goes on after certain first bytes.
+priv fn fits(kind: u32, b: u8) -> bool {
+    match kind {
+        0 => b >= 0x80 && b <= 0xBF
+        1 => b >= 0xA0 && b <= 0xBF
+        2 => b >= 0x80 && b <= 0x9F
+        3 => b >= 0x90 && b <= 0xBF
+        _ => b >= 0x80 && b <= 0x8F
+    }
+}
+
+priv fn Auto.tail(mut a: Auto, t: Tail) -> u32 {
+    let key = (t.node.to_u64() << 32) | (t.need.to_u64() << 28) | (t.kind.to_u64() << 24) | t.bits.to_u64()
+    if a.known_tails.lookup(key) is .Some(i) { return i }
+    let i = TAIL + a.tails.len().to_u32()
+    a.tails.push(t)
+    a.known_tails.insert(key, i)
+    i
+}
+
+/// Adds every state that leads to `x` without taking anything, itself included.
+priv fn Auto.lead(mut a: Auto, n: bsed.nfa.Nfa, x: u32, prev: bsed.nfa.Side, next: bsed.nfa.Side) {
+    if x >= TAIL {
+        a.fresh.push(x)
+        return
+    }
+    a.stack.push(x)
+    while a.stack.try_pop() is .Some(y) {
+        if a.seen[y.to_u64()] == a.stamp { continue }
+        a.seen[y.to_u64()] = a.stamp
+        a.fresh.push(y)
+        for i in n.bounds[y.to_u64()]..n.bounds[y.to_u64() + 1] {
+            let z = n.before[i.to_u64()]
+            let s = n.states[z.to_u64()]
+            if s.op == .Assert && !bsed.nfa.holds(s.arg, prev, next, n.multiline) { continue }
+            a.stack.push(z)
+        }
+    }
+}
+
+/// Adds the states that take byte `b` to get to `x`.
+priv fn Auto.untake(mut a: Auto, n: bsed.nfa.Nfa, x: u32, b: u8) needs { bsed.locale.C } {
+    if x >= TAIL {
+        let t = a.tails[(x - TAIL).to_u64()]
+        let set = n.states[t.node.to_u64()].arg.to_u64()
+        let all = n.sets[set].all
+        if b < 0xC0 {
+            if b < 0x80 || t.need == 3 { return }
+            let bits = t.bits | ((b & 0x3F).to_u32() << (6 * t.need))
+            a.fresh.push(a.tail(Tail { node: t.node, need: t.need + 1, kind: zone(b), bits: if all { 0 } else { bits } }))
+            return
+        }
+        if b < 0xC2 || b > 0xF4 { return }
+        let need: u32 = if b < 0xE0 { 1 } else if b < 0xF0 { 2 } else { 3 }
+        if need != t.need { return }
+        if (b == 0xE0 && t.kind != 2) || (b == 0xED && t.kind == 2) || (b == 0xF0 && t.kind == 0) || (b == 0xF4 && t.kind != 0) { return }
+        let bits = t.bits | ((b.to_u32() & (0x3F >> need)) << (6 * need))
+        if all || n.sets[set].has(a.l, bits) { a.add(t.node) }
+        return
+    }
+    for i in n.taker_bounds[x.to_u64()]..n.taker_bounds[x.to_u64() + 1] {
+        let y = n.takers[i.to_u64()]
+        let s = n.states[y.to_u64()]
+        if s.op == .Byte {
+            if s.arg == b { a.add(y) }
+        } else if s.op == .Set {
+            if n.sets[s.arg.to_u64()].has_byte(b) { a.add(y) } else if b >= 0x80 && b < 0xC0 && n.sets[s.arg.to_u64()].wide {
+                let bits = (b & 0x3F).to_u32()
+                a.fresh.push(a.tail(Tail { node: y, need: 1, kind: zone(b), bits: if n.sets[s.arg.to_u64()].all { 0 } else { bits } }))
+            }
+        }
+    }
+}
+
+priv fn zone(b: u8) -> u32 { if b < 0x90 { 0 } else if b < 0xA0 { 1 } else { 2 } }
+
+priv fn Auto.add(mut a: Auto, x: u32) {
+    if a.seen[x.to_u64()] != a.stamp {
+        a.seen[x.to_u64()] = a.stamp
+        a.fresh.push(x)
+    }
+}
+
+/// Finds the state that has the items in `fresh`, or makes it.
+priv fn Auto.settle(mut a: Auto, n: bsed.nfa.Nfa, side: bsed.nfa.Side) -> u32 {
+    if a.fresh.is_empty() && !a.floating { return DEAD }
+    a.fresh.sort_unstable()
+    a.fresh.dedup()
+    // The side only matters to conditions.
+    let kept = side
+    if !a.back {
+        let waits = false
+        for x in a.fresh { if x < TAIL && n.states[x.to_u64()].op == .Assert { waits = true } }
+        if !waits { kept = .Other }
+    } else if !n.has_conditions { kept = .Other }
+    let h = mix(7, index_of(kept))
+    for x in a.fresh { h = mix(h, x.to_u64()) }
+    let first = a.known.lookup(h) ?? UNKNOWN
+    let i = first
+    while i != UNKNOWN {
+        if a.side[i.to_u64()] == kept && a.same_items(i.to_u64()) { return a.entry(i) }
+        i = a.twin[i.to_u64()]
+    }
+    let made = a.hits.len().to_u32()
+    for x in a.fresh { a.items.push(x) }
+    a.bounds.push(a.items.len().to_u32())
+    a.side.push(kept)
+    a.twin.push(first)
+    a.known.insert(h, made)
+    for _ in 0..a.width { a.table.push(UNKNOWN) }
+    a.hits.push(0)
+    a.hits[made.to_u64()] = a.find_hits(n, made.to_u64(), kept)
+    a.entry(made)
+}
+
+priv fn Auto.same_items(a: Auto, i: u64) -> bool {
+    let from = a.bounds[i].to_u64()
+    if a.bounds[i + 1].to_u64() - from != a.fresh.len() { return false }
+    for k in 0..a.fresh.len() { if a.items[from + k] != a.fresh[k] { return false } }
+    true
+}
+
+/// What the table says for going to state `i`.
+priv fn Auto.entry(a: Auto, i: u32) -> u32 {
+    let h = a.hits[i.to_u64()]
+    i * a.width | (if h == 15 { SURE } else if h != 0 { PERHAPS } else { 0 })
+}
+
+priv fn Auto.find_hits(mut a: Auto, n: bsed.nfa.Nfa, s: u64, side: bsed.nfa.Side) -> u8 {
+    let from = a.bounds[s].to_u64()
+    let to = a.bounds[s + 1].to_u64()
+    let mask: u8 = 0
+    for k in 0..4u64 {
+        a.begin()
+        for i in from..to {
+            let x = a.items[i]
+            if a.back { a.lead(n, x, n.outside(SIDES[k]), side) } else if x < TAIL { a.reach(n, x, side, .Some(SIDES[k])) }
+        }
+        if a.back && a.floating { a.lead(n, 0, n.outside(SIDES[k]), side) }
+        if a.seen[(if a.back { n.start } else { 0 }).to_u64()] == a.stamp { mask |= 1u8 << k.to_u8() }
+        if !n.has_conditions { return if mask != 0 { 15 } else { 0 } }
+    }
+    mask
+}
+
+/// The graph states that state `s` stands for.
+pub fn Auto.items_of(a: Auto, s: u32) -> [u32] {
+    let i = ((s & ROW) / a.width).to_u64()
+    a.items[a.bounds[i].to_u64()..a.bounds[i + 1].to_u64()]
+}
+
+/// No position.
+pub const NOWHERE: u64 = std.u64.MAX
+/// Another matcher has to look.
+pub const UNSURE: u64 = std.u64.MAX - 1
+
+/// Follows the table until it doesn't know, the match can't go on, or only the next byte tells
+/// whether it's one. Returns the entry that says so, or the last one at `end`.
+@inline(always) @overflow(wrap)
+priv fn follow(t: [u32], c: [u8; 256], d: [u8], mut i: u64, end: u64, mut state: u32, mut last: u64) -> u32 requires end <= d.len() {
+    let at = i
+    let s = state
+    let y = s
+    while at < end {
+        y = t[(s & ROW).to_u64() + c[d[at].to_u64()].to_u64()]
+        if y >= SURE {
+            if y >= PERHAPS { break }
+            last = at + 1
+        }
+        s = y
+        at += 1
+    }
+    i = at
+    state = s
+    y
+}
+
+/// Where the longest match that starts at `from` ends, going no further than `end`. `prev` is what
+/// comes before.
+pub fn Auto.longest(mut a: Auto, n: bsed.nfa.Nfa, d: [u8], from: u64, end: u64, prev: bsed.nfa.Side) -> u64 needs { bsed.locale.C } {
+    a.tidy()
+    a.reach = from
+    let s = a.start(n, prev)
+    if s == DEAD { return NOWHERE }
+    let last = NOWHERE
+    if s >= SURE && a.is_hit(s, if from < end { a.side_of(d[from]) } else { .Edge }) { last = from }
+    let i = from
+    while i < end {
+        let y = follow(a.table.view_of(), a.classes, d, mut i, end, mut s, mut last)
+        if i >= end { break }
+        if y == UNKNOWN {
+            y = a.step(n, s, d[i])
+            if y == UNKNOWN { break }
+        }
+        if y == DEAD { break }
+        if y == STRANGE { return UNSURE }
+        i += 1
+        s = y
+        if y >= SURE && a.is_hit(y, if i < end { a.side_of(d[i]) } else { .Edge }) { last = i }
+    }
+    a.reach = i
+    last
+}
+
+/// Where the first match to end does so, at `from` or later, for an automaton that floats and
+/// knows ends of lines. A position before the end of its line if it can't tell.
+pub fn Auto.first_end(mut a: Auto, n: bsed.nfa.Nfa, d: [u8], from: u64, end: u64, prev: bsed.nfa.Side) -> u64 needs { bsed.locale.C } {
+    a.tidy()
+    let s = a.start(n, prev)
+    let i = from
+    if s >= SURE && i < end && a.is_hit(s, a.side_of(d[i])) { return i }
+    while i < end {
+        let y = follow_first(a.table.view_of(), a.classes, d, mut i, end, mut s)
+        if i >= end { break }
+        if y == UNKNOWN {
+            // The state's number is only good until the table starts over.
+            if a.table.len() > FULL {
+                let lo = i
+                while lo > from && d[lo - 1] != a.edge { lo -= 1 }
+                a.forget()
+                s = a.start(n, if lo > from { .Edge } else { prev })
+                i = lo
+                continue
+            }
+            y = a.step(n, s, d[i])
+        }
+        if y == STRANGE { return i }
+        i += 1
+        s = y
+        if y >= SURE && y < DEAD && i < end && a.is_hit(y, a.side_of(d[i])) { return i }
+    }
+    NOWHERE
+}
+
+/// Like [[follow]], but stops at anything special.
+@inline(always) @overflow(wrap)
+priv fn follow_first(t: [u32], c: [u8; 256], d: [u8], mut i: u64, end: u64, mut state: u32) -> u32 requires end <= d.len() {
+    let at = i
+    let s = state
+    let y = s
+    while at < end {
+        y = t[(s & ROW).to_u64() + c[d[at].to_u64()].to_u64()]
+        if y >= SURE { break }
+        s = y
+        at += 1
+    }
+    i = at
+    state = s
+    y
+}
+
+/// The first position from `from` on where a match starts that ends at `hi`, for an automaton that
+/// reads backwards.
+pub fn Auto.earliest(mut a: Auto, n: bsed.nfa.Nfa, d: [u8], lo: u64, hi: u64, from: u64) -> u64 needs { bsed.locale.C } {
+    a.tidy()
+    let s = a.start(n, .Edge)
+    let best = NOWHERE
+    let i = hi
+    if s >= SURE && a.is_hit(s, if i > lo { a.side_of(d[i - 1]) } else { .Edge }) { best = i }
+    while i > from {
+        let y = a.table[(s & ROW).to_u64() + a.classes[d[i - 1].to_u64()].to_u64()]
+        if y == UNKNOWN { y = a.step(n, s, d[i - 1]) }
+        if y == DEAD { break }
+        if y == STRANGE { return UNSURE }
+        i -= 1
+        s = y
+        if y >= SURE && a.is_hit(y, if i > lo { a.side_of(d[i - 1]) } else { .Edge }) { best = i }
+    }
+    best
+}
+
+/// Marks every position from `from` to `hi` where a match starts, for an automaton that floats and
+/// reads backwards. The bit for `lo` comes first.
+pub fn Auto.mark(mut a: Auto, n: bsed.nfa.Nfa, d: [u8], lo: u64, hi: u64, from: u64, mut marks: Vec<u64>) needs { bsed.locale.C } {
+    a.tidy()
+    let words = (hi - lo) / 64 + 1
+    marks.clear()
+    marks.reserve(words)
+    for _ in 0..words { marks.push(0) }
+    let s = a.start(n, .Edge)
+    let i = hi
+    loop {
+        if s >= SURE && a.is_hit(s, if i > lo { a.side_of(d[i - 1]) } else { .Edge }) { marks[(i - lo) / 64] |= 1u64 << ((i - lo) % 64) }
+        if i == from { break }
+        let y = a.table[(s & ROW).to_u64() + a.classes[d[i - 1].to_u64()].to_u64()]
+        if y == UNKNOWN { y = a.step(n, s, d[i - 1]) }
+        s = y
+        i -= 1
+    }
+}

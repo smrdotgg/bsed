@@ -1,0 +1,46 @@
+/// `sed`, for streams of any length.
+namespace bsed
+
+priv fn arguments() -> Vec<std.bytes.Bytes> needs { std.sys.Env } {
+    let out: Vec<std.bytes.Bytes> = []
+    let i: u64 = 0
+    while std.sys.Env.arg_bytes(i) is .Some(a) {
+        out.push(a)
+        i += 1
+    }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc, bsed.locale.C, bsed.posix.Calls } {
+        let program = std.sys.Env.arg0_bytes() ?? std.bytes.Bytes.new()
+        match try { run(program)? } {
+            .Ok(code) => code
+            .Err(f) => {
+                f.print(program.view_of())
+                if f.usage { std.os.write_stderr(bsed.help.usage(std.text.from_utf8_lossy(program.view_of()))) }
+                f.code
+            }
+        }
+    }
+}
+
+/// Does what the command line says and returns the exit code.
+priv fn run(program: std.bytes.Bytes) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
+    let l = bsed.locale.Locale.from_env()
+    let line = bsed.cli.read(arguments())
+    match line.task {
+        .Help => return show(bsed.help.text(std.text.from_utf8_lossy(program.view_of())))?
+        .Version => return show(bsed.help.VERSION)?
+        .Edit => {}
+    }
+    let script = bsed.parse.read(line.pieces, std.mem.replace(mut line.wrong, .None), l)?
+    if line.o.in_place.is_some() && line.files.is_empty() { return fail bsed.fault.Fault.new("no input files", bsed.fault.PANIC) }
+    let m = bsed.machine.Machine.new(move line.o, move script, line.files, l, program)
+    m.run()?
+}
+
+priv fn show(text: str) -> u8 needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    if try { std.os.write_raw_all(1, text)? } is .Err(e) { return fail bsed.fault.Fault.io("couldn't flush stdout", "", "", e) }
+    0
+}

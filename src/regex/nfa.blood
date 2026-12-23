@@ -1,0 +1,242 @@
+/// Patterns as graphs of states.
+namespace bsed.nfa
+
+@derive(Copy, Eq)
+pub enum Op {
+    /// Takes the byte `arg`.
+    Byte
+    /// Takes a character from set `arg`.
+    Set
+    /// Tries `next`, then `alt`.
+    Split
+    /// Group `arg` starts.
+    Open
+    /// Group `arg` ends.
+    Close
+    /// The same, but the group is in something optional, so a match of nothing there doesn't count.
+    CloseMaybe
+    /// Goes on if condition `arg` holds.
+    Assert
+    /// Takes what group `arg` took.
+    Back
+    /// The pattern has matched.
+    Match
+}
+
+@derive(Copy)
+pub struct State { pub op: Op, pub arg: u32, pub next: u32, pub alt: u32 }
+
+pub struct Nfa {
+    pub states: Vec<State>
+    pub start: u32
+    pub sets: Vec<bsed.charset.Set>
+    pub groups: u32
+    /// `^` and `$` also match around `newline`.
+    pub multiline: bool
+    pub newline: u8
+    /// Some state is an `Assert`.
+    pub has_conditions: bool
+    /// Some state is a `CloseMaybe`.
+    pub has_maybe: bool
+    /// Some loop can go round without taking anything.
+    pub has_rounds: bool
+    /// States that lead to each state without taking anything: `before[bounds[s]..bounds[s + 1]]`.
+    pub before: Vec<u32>
+    pub bounds: Vec<u32>
+    /// States that take something and then lead to each state.
+    pub takers: Vec<u32>
+    pub taker_bounds: Vec<u32>
+}
+
+const MAX_STATES: u64 = 1 << 20
+
+priv struct Builder { states: Vec<State>, has_conditions: bool, has_maybe: bool, copied: bool, has_rounds: bool }
+
+/// Builds the graph of a pattern. None if it's too big.
+pub fn build(p: bsed.syntax.Pattern, multiline: bool, newline: u8) -> Option<Nfa> {
+    let b = Builder { states: [], has_conditions: false, has_maybe: false, copied: false, has_rounds: false }
+    b.states.push(State { op: .Match, arg: 0, next: 0, alt: 0 })
+    let start = b.emit(p, p.root, 0, false)
+    if b.states.len() > MAX_STATES { return .None }
+    let n = Nfa {
+        states: b.states, start, sets: p.sets.clone(), groups: p.groups, multiline, newline,
+        has_conditions: b.has_conditions, has_maybe: b.has_maybe, has_rounds: b.has_rounds, before: [], bounds: [], takers: [], taker_bounds: [],
+    }
+    n.reverse()
+    .Some(n)
+}
+
+priv fn Builder.push(mut b: Builder, op: Op, arg: u32, next: u32, alt: u32) -> u32 {
+    b.states.push(State { op, arg, next, alt })
+    b.states.len().to_u32() - 1
+}
+
+/// Adds what matches node `x` and then goes to `next`, and returns where it starts. `maybe` is for
+/// a group that is all of something optional.
+priv fn Builder.emit(mut b: Builder, p: bsed.syntax.Pattern, x: u32, next: u32, maybe: bool) -> u32 {
+    if b.states.len() > MAX_STATES { return next }
+    let n = p.nodes[x.to_u64()]
+    match n.kind {
+        .Empty => next
+        .Byte => b.push(.Byte, n.a, next, 0)
+        .Set => b.push(.Set, n.a, next, 0)
+        .Back => b.push(.Back, n.a, next, 0)
+        .Assert => {
+            b.has_conditions = true
+            b.push(.Assert, n.a, next, 0)
+        }
+        .Cat => {
+            let to = next
+            let i = n.kids.len()
+            while i > 0 {
+                i -= 1
+                to = b.emit(p, n.kids[i], to, false)
+            }
+            to
+        }
+        .Alt => {
+            // ((a|b)|c), as the C library has it.
+            let to = b.emit(p, n.kids[0], next, false)
+            for i in 1..n.kids.len() {
+                let other = b.emit(p, n.kids[i], next, false)
+                to = b.push(.Split, 0, to, other)
+            }
+            to
+        }
+        .Group => {
+            if maybe { b.has_maybe = true }
+            let close = b.push(if maybe { .CloseMaybe } else { .Close }, n.a, next, 0)
+            let inner = b.emit(p, n.kids[0], close, false)
+            b.push(.Open, n.a, inner, 0)
+        }
+        .Repeat => {
+            // The C library repeats a part by copying it, and what is optional within a copy isn't
+            // marked as such. Only the first round is the part itself.
+            let kid = n.kids[0]
+            let copied = b.copied
+            let to = next
+            if n.b == bsed.syntax.FOREVER {
+                let split = b.push(.Split, 0, 0, next)
+                b.copied = copied || n.a > 0
+                if may_be_empty(p, kid) { b.has_rounds = true }
+                let body = b.emit(p, kid, split, !copied)
+                b.states[split.to_u64()].next = body
+                to = split
+            } else if n.b > n.a {
+                // Up to `more` times: ((x)?x)?, as the C library has it.
+                let more = n.b - n.a
+                let exits: Vec<u32> = [next]
+                let body: u32 = 0
+                for i in 0..more {
+                    let first = i + 1 == more
+                    b.copied = copied || n.a > 0 || !first
+                    body = b.emit(p, kid, exits[i.to_u64()], first && !copied)
+                    if i + 1 < more { exits.push(body) }
+                }
+                to = body
+                let i = more.to_u64()
+                while i > 0 {
+                    i -= 1
+                    to = b.push(.Split, 0, to, exits[i])
+                }
+            }
+            for i in 0..n.a {
+                b.copied = copied || i + 1 < n.a
+                to = b.emit(p, kid, to, false)
+            }
+            b.copied = copied
+            to
+        }
+    }
+}
+
+/// Whether node `x` can match without taking anything.
+priv fn may_be_empty(p: bsed.syntax.Pattern, x: u32) -> bool {
+    let n = p.nodes[x.to_u64()]
+    match n.kind {
+        .Empty | .Assert | .Back => true
+        .Byte | .Set => false
+        .Cat => {
+            for k in n.kids { if !may_be_empty(p, k) { return false } }
+            true
+        }
+        .Alt => {
+            for k in n.kids { if may_be_empty(p, k) { return true } }
+            false
+        }
+        .Group => may_be_empty(p, n.kids[0])
+        .Repeat => n.a == 0 || may_be_empty(p, n.kids[0])
+    }
+}
+
+/// Whether a state takes something from the text.
+@inline(always)
+pub fn State.takes(s: State) -> bool { s.op == .Byte || s.op == .Set || s.op == .Back }
+
+/// Fills in the edges backwards.
+priv fn Nfa.reverse(mut n: Nfa) {
+    let count = n.states.len()
+    let free: Vec<u32> = Vec.filled(count + 1, 0)
+    let taking: Vec<u32> = Vec.filled(count + 1, 0)
+    for s in n.states {
+        if s.op == .Match { continue }
+        if s.takes() { taking[s.next.to_u64()] += 1 } else { free[s.next.to_u64()] += 1 }
+        if s.op == .Split { free[s.alt.to_u64()] += 1 }
+    }
+    let a: u32 = 0
+    let b: u32 = 0
+    for i in 0..count + 1 {
+        let x = free[i]
+        let y = taking[i]
+        free[i] = a
+        taking[i] = b
+        a += x
+        b += y
+    }
+    n.bounds = free.clone()
+    n.taker_bounds = taking.clone()
+    n.before = Vec.filled(a.to_u64(), 0)
+    n.takers = Vec.filled(b.to_u64(), 0)
+    for i in 0..count {
+        let s = n.states[i]
+        if s.op == .Match { continue }
+        let t = s.next.to_u64()
+        if s.takes() {
+            n.takers[taking[t].to_u64()] = i.to_u32()
+            taking[t] += 1
+        } else {
+            n.before[free[t].to_u64()] = i.to_u32()
+            free[t] += 1
+        }
+        if s.op == .Split {
+            let u = s.alt.to_u64()
+            n.before[free[u].to_u64()] = i.to_u32()
+            free[u] += 1
+        }
+    }
+}
+
+/// What is next to a position in a text.
+@derive(Copy, Eq)
+pub enum Side { Edge, Newline, Word, Other }
+
+/// What a match starts after. Unless lines count, a newline outside of it is nothing special.
+@inline
+pub fn Nfa.outside(n: Nfa, side: Side) -> Side { if side == .Newline && !n.multiline { .Other } else { side } }
+
+/// Whether condition `c` holds between `prev` and `next`.
+pub fn holds(c: u32, prev: Side, next: Side, multiline: bool) -> bool {
+    let before = prev == .Word
+    let after = next == .Word
+    match bsed.syntax.condition_of(c) {
+        // As in the C library, a newline that is part of the match always starts a line.
+        .LineStart => prev == .Edge || prev == .Newline
+        .LineEnd => next == .Edge || (multiline && next == .Newline)
+        .TextStart => prev == .Edge
+        .TextEnd => next == .Edge
+        .WordStart => !before && after
+        .WordEnd => before && !after
+        .WordEdge => before != after
+        .NotWordEdge => before == after
+    }
+}

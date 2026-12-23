@@ -1,0 +1,590 @@
+/// Reading POSIX regular expressions, basic and extended, with GNU's additions.
+namespace bsed.syntax
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// Matches nothing at all, successfully.
+    Empty
+    /// The byte `a`.
+    Byte
+    /// A character from set `a`.
+    Set
+    /// `kids`, one after another.
+    Cat
+    /// One of `kids`.
+    Alt
+    /// The kid, from `a` to `b` times.
+    Repeat
+    /// The kid, remembered as group `a`.
+    Group
+    /// What group `a` matched, again.
+    Back
+    /// The condition `a`.
+    Assert
+}
+
+@derive(Copy, Eq)
+pub enum Condition { LineStart, LineEnd, TextStart, TextEnd, WordStart, WordEnd, WordEdge, NotWordEdge }
+
+pub struct Node { pub kind: Kind, pub a: u32, pub b: u32, pub kids: Vec<u32> }
+
+/// No upper bound for a repeat.
+pub const FOREVER: u32 = std.u32.MAX
+
+@derive(Copy)
+pub struct Options {
+    pub extended: bool
+    pub fold: bool
+    pub multiline: bool
+    /// Do without `\+`, `\w` and the like.
+    pub posix: bool
+    /// Take `[:space:]` for a list of characters.
+    pub lenient: bool
+    /// The byte that ends lines.
+    pub delim: u8
+}
+
+/// A pattern that has been read.
+pub struct Pattern {
+    pub nodes: Vec<Node>
+    pub sets: Vec<bsed.charset.Set>
+    pub root: u32
+    /// Groups, not counting the whole.
+    pub groups: u32
+    pub has_back: bool
+    /// It asks about the edges of words.
+    pub has_words: bool
+    /// It has bytes that aren't characters in the locale.
+    pub has_stray: bool
+}
+
+/// Why a pattern makes no sense, in the C library's words.
+pub struct Bad { pub why: str }
+
+/// What's wrong with `[:space:]`. GNU `sed` says so in a different way than about everything else.
+pub const BARE_CLASS: str = "character class syntax is [[:space:]], not [:space:]"
+
+/// And about a comma with a backslash between braces, which the C library puts up with.
+pub const ODD_BOUNDS: str = "invalid content of \\{\\}"
+
+const MAX_REPEAT: u32 = 32767
+
+@derive(Copy, Eq)
+priv enum Token {
+    End
+    Literal
+    Any
+    Open
+    Close
+    Bar
+    Star
+    Plus
+    Maybe
+    Brace
+    Unbrace
+    Bracket
+    Caret
+    Dollar
+    Back
+    Assert
+    Word
+    NotWord
+    Space
+    NotSpace
+}
+
+priv struct Reader {
+    d: [u8]
+    at: u64
+    o: Options
+    l: bsed.locale.Locale
+    p: Pattern
+    /// The current token, the character or number it carries, and where the next one starts.
+    token: Token
+    code: u32
+    next: u64
+    /// `^` is an anchor right here.
+    fresh: bool
+    /// Groups that have been closed.
+    closed: Vec<bool>
+    depth: u32
+    /// There is something like `[:space:]`.
+    bare: bool
+    odd: bool
+}
+
+/// Reads a pattern.
+pub fn read(d: [u8], o: Options, l: bsed.locale.Locale) -> Pattern needs { bsed.locale.C } fails { Bad } {
+    let p = Pattern { nodes: [], sets: [], root: 0, groups: 0, has_back: false, has_words: false, has_stray: false }
+    let r = Reader { d, at: 0, o, l, p: move p, token: .End, code: 0, next: 0, fresh: true, closed: [false], depth: 0, bare: false, odd: false }
+    r.look()?
+    r.fresh = false
+    let root = r.alternatives()?
+    if r.token == .Close { return fail Bad { why: "Unmatched ) or \\)" } }
+    // Anything else that is wrong comes first.
+    if r.bare { return fail Bad { why: BARE_CLASS.clone() } }
+    if r.odd { return fail Bad { why: ODD_BOUNDS.clone() } }
+    r.p.root = root
+    r.p
+}
+
+priv fn Reader.add(mut r: Reader, kind: Kind, a: u32, b: u32, move kids: Vec<u32>) -> u32 {
+    r.p.nodes.push(Node { kind, a, b, kids })
+    r.p.nodes.len().to_u32() - 1
+}
+
+/// Finds out what the token at `at` is.
+priv fn Reader.look(mut r: Reader) needs { bsed.locale.C } fails { Bad } {
+    let d = r.d
+    let n = d.len()
+    let e = r.o.extended
+    r.code = 0
+    r.next = r.at + 1
+    if r.at >= n {
+        r.token = .End
+        r.next = n
+        return
+    }
+    let c = d[r.at]
+    r.code = c.to_u32()
+    r.token = .Literal
+    if c == '\\' {
+        if r.at + 1 >= n { return fail Bad { why: "Trailing backslash" } }
+        let x = d[r.at + 1]
+        r.next = r.at + 2
+        r.code = x.to_u32()
+        match x {
+            '(' => if !e { r.token = .Open }
+            ')' => if !e { r.token = .Close }
+            '{' => if !e { r.token = .Brace }
+            '}' => if !e { r.token = .Unbrace }
+            _ if r.o.posix && (x < '1' || x > '9') && x < 0x80 => {}
+            '|' => if !e { r.token = .Bar }
+            '+' => if !e { r.token = .Plus }
+            '?' => if !e { r.token = .Maybe }
+            'w' => r.token = .Word
+            'W' => r.token = .NotWord
+            's' => r.token = .Space
+            'S' => r.token = .NotSpace
+            '<' => r.condition(.WordStart)
+            '>' => r.condition(.WordEnd)
+            'b' => r.condition(.WordEdge)
+            'B' => r.condition(.NotWordEdge)
+            '`' => r.condition(.TextStart)
+            '\'' => r.condition(.TextEnd)
+            _ => {
+                if x >= '1' && x <= '9' {
+                    r.token = .Back
+                    r.code = (x - '0').to_u32()
+                } else if x >= 0x80 {
+                    // The character itself, all of it.
+                    r.at += 1
+                    r.character()
+                }
+            }
+        }
+        return
+    }
+    match c {
+        '(' => if e { r.token = .Open }
+        ')' => if e { r.token = .Close }
+        '{' => if e { r.token = .Brace }
+        '}' => if e { r.token = .Unbrace }
+        '|' => if e { r.token = .Bar }
+        '+' => if e { r.token = .Plus }
+        '?' => if e { r.token = .Maybe }
+        '*' => r.token = .Star
+        '.' => r.token = .Any
+        '[' => r.token = .Bracket
+        '^' => if e || r.fresh { r.token = .Caret }
+        '$' => if e || r.at_branch_end() { r.token = .Dollar }
+        _ => if c >= 0x80 { r.character() }
+    }
+}
+
+priv fn Reader.condition(mut r: Reader, c: Condition) {
+    r.token = .Assert
+    r.code = number_of(c)
+}
+
+const CONDITIONS: [Condition; 8] = [.LineStart, .LineEnd, .TextStart, .TextEnd, .WordStart, .WordEnd, .WordEdge, .NotWordEdge]
+
+priv fn number_of(c: Condition) -> u32 {
+    for i in 0..8u64 { if CONDITIONS[i] == c { return i.to_u32() } }
+    0
+}
+
+pub fn condition_of(n: u32) -> Condition { CONDITIONS[n.to_u64()] }
+
+/// Whether the byte after `at` ends a branch, for `$` in basic expressions.
+priv fn Reader.at_branch_end(r: Reader) -> bool {
+    let i = r.at + 1
+    if i >= r.d.len() { return true }
+    r.d[i] == '\\' && i + 1 < r.d.len() && (r.d[i + 1] == ')' || r.d[i + 1] == '|')
+}
+
+/// Takes a whole character at `at`.
+priv fn Reader.character(mut r: Reader) needs { bsed.locale.C } {
+    let c = r.l.char_at(r.d, r.at, r.d.len())
+    r.next = r.at + c.len
+    r.code = c.code
+    if c.code == bsed.locale.NONE {
+        r.p.has_stray = true
+        r.code = r.d[r.at].to_u32()
+    }
+}
+
+/// Moves on to the next token.
+priv fn Reader.advance(mut r: Reader) needs { bsed.locale.C } fails { Bad } {
+    r.at = r.next
+    r.look()?
+}
+
+/// Moves on to the start of a branch.
+priv fn Reader.advance_fresh(mut r: Reader) needs { bsed.locale.C } fails { Bad } {
+    r.at = r.next
+    r.fresh = true
+    r.look()?
+    r.fresh = false
+}
+
+priv fn Reader.alternatives(mut r: Reader) -> u32 needs { bsed.locale.C } fails { Bad } {
+    let before = r.closed.clone()
+    let first = r.branch()?
+    if r.token != .Bar { return first }
+    let kids: Vec<u32> = [first]
+    // A branch can't refer to groups in the ones before it.
+    let all = r.closed.clone()
+    while r.token == .Bar {
+        for i in 0..r.closed.len() { r.closed[i] = i < before.len() && before[i] }
+        r.advance_fresh()?
+        kids.push(r.branch()?)
+        for i in 0..r.closed.len() { if i >= all.len() { all.push(r.closed[i]) } else if r.closed[i] { all[i] = true } }
+    }
+    r.closed = move all
+    // The C library prefers something to nothing, but only looks at the first two.
+    if r.is_empty(kids[0]) && !r.is_empty(kids[1]) { kids.swap(0, 1) }
+    r.add(.Alt, 0, 0, move kids)
+}
+
+priv fn Reader.is_empty(r: Reader, x: u32) -> bool { r.p.nodes[x.to_u64()].kind == .Empty }
+
+priv fn Reader.branch(mut r: Reader) -> u32 needs { bsed.locale.C } fails { Bad } {
+    let kids: Vec<u32> = []
+    while r.token != .End && r.token != .Bar {
+        if r.token == .Close && (r.depth > 0 || !r.o.extended) { break }
+        let piece = r.piece()?
+        let k = r.p.nodes[piece.to_u64()].kind
+        // Multi-byte characters come as a sequence.
+        if k == .Cat {
+            for x in r.p.nodes[piece.to_u64()].kids { kids.push(x) }
+        } else if k != .Empty { kids.push(piece) }
+    }
+    if kids.len() == 1 { return kids[0] }
+    let kind: Kind = if kids.is_empty() { .Empty } else { .Cat }
+    r.add(kind, 0, 0, move kids)
+}
+
+const NOTHING_TO_REPEAT: str = "Invalid preceding regular expression"
+
+/// One element and how often it repeats.
+priv fn Reader.piece(mut r: Reader) -> u32 needs { bsed.locale.C } fails { Bad } {
+    let e = r.o.extended
+    let t = r.token
+    let x: u32 = match t {
+        .Caret | .Dollar | .Assert => {
+            let which = if t == .Caret { 0 } else if t == .Dollar { 1 } else { r.code }
+            // The start and the end of the text are those of the part.
+            if r.by_part() && (which == 2 || which == 3) { which -= 2 }
+            if which >= 4 { r.p.has_words = true }
+            r.advance()?
+            // Nothing repeats a condition. In basic expressions, what looks like it is a literal.
+            return r.add(.Assert, which, 0, [])
+        }
+        .Star | .Plus | .Maybe => {
+            if e { return fail Bad { why: NOTHING_TO_REPEAT.clone() } }
+            r.literal()
+        }
+        .Brace => return fail Bad { why: NOTHING_TO_REPEAT.clone() }
+        .Close => {
+            // POSIX leaves open what this means, and GNU `sed` only takes it as it is if asked to.
+            if !r.o.posix { return fail Bad { why: "Unmatched ) or \\)" } }
+            r.literal()
+        }
+        .Open => r.group()?
+        .Bracket => r.bracket()?
+        .Any => {
+            let s = bsed.charset.Set.any(r.l, !r.o.multiline)
+            if r.o.multiline { s.drop_byte(r.o.delim) }
+            r.set(move s)
+        }
+        .Word | .NotWord => {
+            let s = bsed.charset.Set.new(false)
+            s.add_class(.Alnum)
+            s.add_range('_', '_')
+            r.finished(move s, t == .NotWord)
+        }
+        .Space | .NotSpace => {
+            let s = bsed.charset.Set.new(false)
+            s.add_class(.Space)
+            r.finished(move s, t == .NotSpace)
+        }
+        .Back => {
+            let n = r.code.to_u64()
+            if n >= r.closed.len() || !r.closed[n] { return fail Bad { why: "Invalid back reference" } }
+            r.p.has_back = true
+            r.add(.Back, r.code, 0, [])
+        }
+        _ => r.literal()
+    }
+    r.advance()?
+    let made = x
+    while r.token == .Star || r.token == .Plus || r.token == .Maybe || r.token == .Brace {
+        made = r.repeat(made)?
+        if !e && (r.token == .Star || r.token == .Brace) { return fail Bad { why: NOTHING_TO_REPEAT.clone() } }
+    }
+    made
+}
+
+priv fn Reader.set(mut r: Reader, move s: bsed.charset.Set) -> u32 {
+    if r.by_part() { s.drop_byte(0) }
+    let which = r.p.sets.len()
+    for i in 0..r.p.sets.len() { if r.p.sets[i].is_same(s) { which = i } }
+    if which == r.p.sets.len() { r.p.sets.push(s) }
+    r.add(.Set, which.to_u32(), 0, [])
+}
+
+/// With both `-z` and `M`, every part between NULs is searched for itself.
+priv fn Reader.by_part(r: Reader) -> bool { r.o.multiline && r.o.delim == 0 }
+
+priv fn Reader.finished(mut r: Reader, move s: bsed.charset.Set, negated: bool) -> u32 needs { bsed.locale.C } {
+    if negated { s.negate() }
+    s.finish(r.l)
+    r.set(move s)
+}
+
+/// The current token as a plain character.
+priv fn Reader.literal(mut r: Reader) -> u32 needs { bsed.locale.C } {
+    let from = r.at + (if r.d[r.at] == '\\' && r.next > r.at + 1 { 1 } else { 0 })
+    if r.o.fold {
+        let up = r.l.upper(r.code)
+        if up != r.code || r.l.lower(r.code) != r.code || r.next - from > 1 {
+            let s = bsed.charset.Set.new(true)
+            s.add_range(up, up)
+            return r.finished(move s, false)
+        }
+    }
+    if r.next - from == 1 && r.d[from] == 0 && r.by_part() { return r.finished(bsed.charset.Set.new(false), false) }
+    if r.next - from == 1 { return r.add(.Byte, r.d[from].to_u32(), 0, []) }
+    let kids: Vec<u32> = []
+    for i in from..r.next { kids.push(r.add(.Byte, r.d[i].to_u32(), 0, [])) }
+    r.add(.Cat, 0, 0, move kids)
+}
+
+priv fn Reader.group(mut r: Reader) -> u32 needs { bsed.locale.C } fails { Bad } {
+    r.p.groups += 1
+    let n = r.p.groups
+    r.closed.push(false)
+    r.depth += 1
+    if r.depth > 1000 { return fail Bad { why: "Regular expression too big" } }
+    r.advance_fresh()?
+    let kid = r.alternatives()?
+    if r.token != .Close { return fail Bad { why: "Unmatched ( or \\(" } }
+    r.depth -= 1
+    r.closed[n.to_u64()] = true
+    r.add(.Group, n, 0, [kid])
+}
+
+/// Wraps an element in the repeat that is the current token.
+priv fn Reader.repeat(mut r: Reader, x: u32) -> u32 needs { bsed.locale.C } fails { Bad } {
+    let lo: u32 = if r.token == .Plus { 1 } else { 0 }
+    let hi: u32 = if r.token == .Maybe { 1 } else { FOREVER }
+    if r.token == .Brace {
+        let (a, b) = r.bounds()?
+        lo = a
+        hi = b
+    }
+    r.advance()?
+    if hi == 0 { return r.add(.Empty, 0, 0, []) }
+    if lo == 1 && hi == 1 { return x }
+    r.add(.Repeat, lo, hi, [x])
+}
+
+/// Reads up to the end of `{2,5}`.
+priv fn Reader.bounds(mut r: Reader) -> (u32, u32) fails { Bad } {
+    let at = r.next
+    let n = r.d.len()
+    let lo = r.number(mut at)
+    let hi = lo
+    let c = r.comma(at)
+    if lo == MISSING && at < n {
+        if c == 0 { return fail Bad { why: BAD_BOUNDS.clone() } }
+        lo = 0
+    }
+    if lo != WRONG && c > 0 {
+        if c == 2 { r.odd = true }
+        at += c
+        hi = r.number(mut at)
+        if hi == MISSING { hi = FOREVER }
+    }
+    // What's missing matters more than what's wrong.
+    if at >= n { return fail Bad { why: "Unmatched \\{" } }
+    if lo == WRONG || hi == WRONG || lo > hi || r.comma(at) > 0 { return fail Bad { why: BAD_BOUNDS.clone() } }
+    if (if hi == FOREVER { lo } else { hi }) > MAX_REPEAT { return fail Bad { why: "Regular expression too big" } }
+    r.next = at + (if r.d[at] == '\\' { 2 } else { 1 })
+    (lo, hi)
+}
+
+/// How long the comma at `at` is, which may have a backslash. 0 if there is none.
+priv fn Reader.comma(r: Reader, at: u64) -> u64 {
+    if at < r.d.len() && r.d[at] == ',' { 1 } else if at + 1 < r.d.len() && r.d[at] == '\\' && r.d[at + 1] == ',' { 2 } else { 0 }
+}
+
+const BAD_BOUNDS: str = "Invalid content of \\{\\}"
+
+/// What `number` returns if there is nothing, or something else.
+const MISSING: u32 = std.u32.MAX - 1
+const WRONG: u32 = std.u32.MAX - 2
+
+/// The number before the next comma or closing brace.
+priv fn Reader.number(r: Reader, mut at: u64) -> u32 {
+    let v = MISSING
+    let n = r.d.len()
+    while at < n && r.comma(at) == 0 {
+        let c = r.d[at]
+        let pair = c == '\\' && at + 1 < n
+        if if r.o.extended { c == '}' } else { pair && r.d[at + 1] == '}' } { break }
+        v = if v == WRONG || c < '0' || c > '9' { WRONG } else if v == MISSING { (c - '0').to_u32() } else { std.num.min(v * 10 + (c - '0').to_u32(), MAX_REPEAT + 1) }
+        at += if pair { 2 } else { 1 }
+    }
+    v
+}
+
+const OPEN_BRACKET: str = "Unmatched [, [^, [:, [., or [="
+
+/// Reads up to the end of `[...]`.
+priv fn Reader.bracket(mut r: Reader) -> u32 needs { bsed.locale.C } fails { Bad } {
+    let s = bsed.charset.Set.new(r.o.fold)
+    let d = r.d
+    let n = d.len()
+    let i = r.at + 1
+    let negated = i < n && d[i] == '^'
+    if negated { i += 1 }
+    let first = i
+    // Set by what looks like the name of a class: a colon at both ends and more than that between.
+    let plain = true
+    let named = false
+    if i >= n { return fail Bad { why: "Invalid regular expression" } }
+    loop {
+        if i >= n { return fail Bad { why: OPEN_BRACKET.clone() } }
+        if d[i] == ']' && i > first { break }
+        if d[i] != ':' { named = true }
+        if d[i] == '[' && i + 1 < n && d[i + 1] == ':' {
+            plain = false
+            let end = name_end(d, i + 2, ':')?
+            match bsed.locale.Class.named(d[i + 2..end]) {
+                .Some(k) => s.add_class(k)
+                .None => return fail Bad { why: "Invalid character class name" }
+            }
+            i = end + 2
+            if i + 1 < n && d[i] == '-' && d[i + 1] != ']' { return fail Bad { why: "Invalid range end" } }
+            continue
+        }
+        if d[i] == '[' && i + 1 < n && (d[i + 1] == '.' || d[i + 1] == '=') { plain = false }
+        let from = element(d, r.l, mut i)?
+        let to = from
+        if i + 1 < n && d[i] == '-' && d[i + 1] != ']' {
+            i += 1
+            plain = false
+            if d[i] == '[' && i + 1 < n && d[i + 1] == ':' { return fail Bad { why: "Invalid range end" } }
+            to = element(d, r.l, mut i)?
+            // `a-c-e` makes no sense either.
+            if to != '-' && i < n && d[i] == '-' && (i + 1 == n || d[i + 1] != ']') { return fail Bad { why: "Invalid range end" } }
+        }
+        if r.o.fold {
+            from = r.l.upper(from)
+            to = r.l.upper(to)
+        }
+        if from > to { return fail Bad { why: "Invalid range end" } }
+        s.add_range(from, to)
+    }
+    r.next = i + 1
+    if plain && named && !r.o.lenient && d[first] == ':' && d[i - 1] == ':' { r.bare = true }
+    if negated { return r.all_but(move s) }
+    s.finish(r.l)
+    r.set(move s)
+}
+
+/// Every character but those in `s`. With `M`, that leaves out the ends of lines too.
+priv fn Reader.all_but(mut r: Reader, move s: bsed.charset.Set) -> u32 needs { bsed.locale.C } {
+    if r.o.multiline {
+        s.add_range('\n', '\n')
+        s.add_range(r.o.delim.to_u32(), r.o.delim.to_u32())
+    }
+    r.finished(move s, true)
+}
+
+/// Where the list ends that starts at `d[at]`, or the end of `d`.
+pub fn list_end(d: [u8], at: u64) -> u64 {
+    let n = d.len()
+    let i = at + 1
+    if i < n && d[i] == '^' { i += 1 }
+    let first = i
+    while i < n {
+        if d[i] == ']' && i > first { return i + 1 }
+        if d[i] == '[' && i + 1 < n && (d[i + 1] == ':' || d[i + 1] == '.' || d[i + 1] == '=') {
+            // Up to `:]`, where GNU sed skips every `[` between the two.
+            let c = d[i + 1]
+            i += 2
+            loop {
+                while i < n && d[i] != c { i += 1 }
+                i += 1
+                while i < n && d[i] == '[' { i += 1 }
+                if i >= n { return n }
+                i += 1
+                if d[i - 1] == ']' { break }
+            }
+            continue
+        }
+        i += 1
+    }
+    n
+}
+
+/// The same for a name in a pattern, which can't be long.
+priv fn name_end(d: [u8], from: u64, c: u8) -> u64 fails { Bad } {
+    let end = close_of(d, from, c) ?? d.len()
+    if end == d.len() || end - from >= 32 { return fail Bad { why: OPEN_BRACKET.clone() } }
+    end
+}
+
+/// Where the `:]`, `.]` or `=]` is that ends a name.
+priv fn close_of(d: [u8], from: u64, c: u8) -> Option<u64> {
+    let i = from
+    while i + 1 < d.len() {
+        if d[i] == c && d[i + 1] == ']' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// One character of a list, or an end of a range.
+priv fn element(d: [u8], l: bsed.locale.Locale, mut i: u64) -> u32 needs { bsed.locale.C } fails { Bad } {
+    let n = d.len()
+    if i >= n { return fail Bad { why: OPEN_BRACKET.clone() } }
+    if d[i] == '[' && i + 1 < n && (d[i + 1] == '.' || d[i + 1] == '=') {
+        let end = name_end(d, i + 2, d[i + 1])?
+        let name = d[i + 2..end]
+        i = end + 2
+        // A list without an end is the first thing to complain about.
+        if std.bytes.find_byte(d, i, n, ']') == n { return fail Bad { why: OPEN_BRACKET.clone() } }
+        if name.is_empty() { return fail Bad { why: "Invalid collation character" } }
+        let c = l.char_at(name, 0, name.len())
+        if c.len != name.len() || c.code == bsed.locale.NONE { return fail Bad { why: "Invalid collation character" } }
+        return c.code
+    }
+    let c = l.char_at(d, i, n)
+    i += c.len
+    // Nothing is a character that isn't one.
+    if c.code == bsed.locale.NONE { bsed.locale.NONE - 1 } else { c.code }
+}

@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: How long each part compares random scripts
+        default: "600"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-24.04 }
+          - { name: linux-arm64, os: ubuntu-24.04-arm }
+          - { name: macos-arm64, os: macos-15 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - run: blood check
+      - run: blood test
+      - run: blood build --release -o bsed
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bsed-${{ matrix.name }}
+          path: bsed
+          if-no-files-found: error
+
+  test:
+    name: test ${{ matrix.name }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-24.04 }
+          - { name: linux-arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bsed-${{ matrix.name }}
+      - run: |
+          chmod +x bsed
+          sudo locale-gen en_US.UTF-8
+      - name: What GNU sed 4.9 did
+        run: tests/cases.py ./bsed
+      # One stream of scripts per core, new ones every time.
+      - name: Random scripts against GNU sed
+        env:
+          SECS: ${{ inputs.seconds || '90' }}
+        run: |
+          sed --version | head -1
+          tests/fuzz.py --ours ./bsed --gnu /usr/bin/sed --seconds "$SECS" --seed "$GITHUB_RUN_ID" --most 5 --allow 0.002
+
+  gnu:
+    name: GNU tests ${{ matrix.name }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-24.04 }
+          - { name: linux-arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bsed-${{ matrix.name }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: build/gnu
+          key: gnu-${{ matrix.name }}-${{ hashFiles('tests/gnu.sh') }}
+      - run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends valgrind locales
+      - name: GNU sed itself
+        run: tests/gnu.sh /usr/bin/sed || true
+      - name: bsed
+        run: |
+          chmod +x bsed
+          tests/gnu.sh ./bsed

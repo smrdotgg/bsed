@@ -1,0 +1,50 @@
+/// The pattern space and the hold space.
+namespace bsed.space
+
+/// A text that can grow, and be cut off at the front.
+pub struct Space {
+    pub d: std.bytes.Bytes
+    pub from: u64
+    /// The text is the current line of the input, where it was read, and not in `d`.
+    pub inside: bool
+    /// It gets an end of line when it's printed.
+    pub whole: bool
+}
+
+pub fn Space.new() -> Space { Space { d: std.bytes.Bytes.new(), from: 0, inside: false, whole: true } }
+
+/// Where the text is.
+@inline(always)
+pub fn Space.view_in(s: Space, input: bsed.input.Input) -> [u8] from { s, input } {
+    if s.inside { input.d.view_range(input.lo, input.hi) } else { s.d.view_range(s.from, s.d.len()) }
+}
+
+pub fn Space.clear(mut s: Space) {
+    s.d.clear()
+    s.from = 0
+    s.inside = false
+}
+
+/// Makes the text its own.
+pub fn Space.settle(mut s: Space, input: bsed.input.Input) {
+    if !s.inside { return }
+    s.d.clear()
+    s.d.push_bytes(input.d.view_range(input.lo, input.hi))
+    s.from = 0
+    s.inside = false
+}
+
+/// Becomes a copy of `other`.
+pub fn Space.become(mut s: Space, other: Space, input: bsed.input.Input) {
+    s.clear()
+    s.d.push_bytes(other.view_in(input))
+    s.whole = other.whole
+}
+
+/// Adds an end of line and `other`.
+pub fn Space.join(mut s: Space, other: Space, delim: u8, input: bsed.input.Input) {
+    s.settle(input)
+    s.d.push_byte(delim)
+    s.d.push_bytes(other.view_in(input))
+    s.whole = other.whole
+}

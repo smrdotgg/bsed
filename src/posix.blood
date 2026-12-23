@@ -1,0 +1,58 @@
+/// System calls that std doesn't wrap, and small helpers around those it does.
+namespace bsed.posix
+
+pub shareable extern service Calls {
+    fn isatty(fd: i32) -> i32 = "isatty";
+    fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
+    fn fchown(fd: i32, owner: u32, group: u32) -> i32 fails { std.os.Errno } = "fchown";
+}
+
+/// Reads up to `into.len()` bytes, waiting for the first. Zero is the end.
+pub fn read(raw: i32, mut into: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    loop {
+        match try { std.os.Libc.read(raw, mut into)? } {
+            .Ok(n) => return n.to_u64()
+            .Err(e) => if e.code != std.os.EINTR { return fail e }
+        }
+    }
+}
+
+pub fn open(name: [u8], flags: i32, mode: u32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.into_raw(move std.os.open_bytes(name, flags | std.os.O_CLOEXEC, mode)?)
+}
+
+pub fn close(raw: i32) needs { std.os.Libc } { if raw > 2 { std.os.close_quiet(std.os.from_raw(raw)) } }
+
+/// What the system knows about an open file.
+pub fn look(raw: i32) -> std.sys.CStat needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.from_raw(raw)
+    let st = try { fd.fstat()? }
+    let _ = std.os.into_raw(move fd)
+    st?
+}
+
+const S_IFMT: u16 = 0o170000
+const S_IFREG: u16 = 0o100000
+
+pub fn is_regular(s: std.sys.CStat) -> bool { std.sys.stat_mode(s) & S_IFMT == S_IFREG }
+
+/// Moves back by `n` bytes, if the file can do that.
+pub fn step_back(raw: i32, n: u64) needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw)
+    let _ = try { fd.lseek(0 - n.to_i64(), std.os.SEEK_CUR)? }
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Moves back to the start, if the file can do that.
+pub fn rewind(raw: i32) needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw)
+    let _ = try { fd.lseek(0, std.os.SEEK_SET)? }
+    let _ = std.os.into_raw(move fd)
+}
+
+pub fn can_seek(raw: i32) -> bool needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw)
+    let at = try { fd.lseek(0, std.os.SEEK_CUR)? }
+    let _ = std.os.into_raw(move fd)
+    at.is_ok()
+}

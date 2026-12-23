@@ -1,0 +1,10 @@
+/// `bsed`: GNU `sed`, rewritten in Blood.
+Package {
+    name: "bsed"
+    version: "0.1.0"
+    src: "src"
+    entry: "bsed.main"
+    ffi: Ffi {
+        symbols: ["setlocale", "nl_langinfo", "strerror", "wctype", "iswctype", "towupper", "towlower", "btowc", "mbrtowc", "wcrtomb", "isatty", "fchmod", "fchown"]
+    }
+}

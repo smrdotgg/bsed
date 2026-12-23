@@ -1,0 +1,43 @@
+/// What `--help` and `--version` print.
+namespace bsed.help
+
+/// Scripts look for GNU `sed` in this, and take the last word for its version.
+pub const VERSION: str = "bsed 0.1.0 (compatible with GNU sed) 4.9\n"
+
+/// How to use the program.
+pub fn usage(program: str) -> str { "Usage: $program [OPTION]... {script-only-if-no-other-script} [input-file]...\n$BODY" }
+
+pub fn text(program: str) -> str { "${usage(program)}$END" }
+
+const BODY: str = """
+
+Edits text line by line, as a script says. Without an input file, or for the file -,
+reads standard input. Takes the options and scripts of GNU sed and gives the same output.
+
+The script:
+  -e, --expression=SCRIPT    run SCRIPT; give it again to add more lines
+  -f, --file=FILE            run the script in FILE (- is standard input)
+  -E, -r, --regexp-extended  use extended regular expressions
+      --posix                do without GNU sed's extensions
+      --sandbox              refuse scripts that run programs or touch files
+
+Input and output:
+  -n, --quiet, --silent      print only what the script says
+  -i, --in-place[=SUFFIX]    write the result over each input file, and keep the
+                             original under a name with SUFFIX, if there is one
+      --follow-symlinks      with -i, edit the file that a link leads to
+  -s, --separate             count lines anew for each file
+  -z, --null-data            end lines with NUL instead of newline
+  -l, --line-length=N        break lines at N characters for the `l' command
+  -u, --unbuffered           read no more than needed, and print each line at once
+  -b, --binary               do nothing; for scripts that also run on Windows
+
+      --debug                show the script and what each command does
+      --help                 print this and quit
+      --version              print the version and quit
+
+"""
+
+const END: str = """
+E-mail isn't needed to report a bug: https://github.com/smrdotgg/bsed/issues
+"""

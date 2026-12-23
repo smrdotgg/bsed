@@ -1,0 +1,86 @@
+/// Sets of characters.
+namespace bsed.charset
+
+@derive(Copy)
+pub struct Range { pub lo: u32, pub hi: u32 }
+
+/// Which characters an element of a pattern takes.
+pub struct Set {
+    /// Characters of one byte, by that byte.
+    pub bytes: [u64; 4]
+    /// The set has characters of more than one byte, or might.
+    pub wide: bool
+    /// It has every one of those.
+    pub all: bool
+    /// What it's made of. With `fold`, ranges are in upper case.
+    ranges: Vec<Range>
+    classes: Vec<bsed.locale.Class>
+    negated: bool
+    fold: bool
+}
+
+pub fn Set.new(fold: bool) -> Set {
+    Set { bytes: [0; 4], wide: false, all: false, ranges: [], classes: [], negated: false, fold }
+}
+
+@inline(always)
+pub fn Set.has_byte(s: Set, b: u8) -> bool { s.bytes[(b >> 6).to_u64()] >> (b & 63) & 1 == 1 }
+
+pub fn Set.add_byte(mut s: Set, b: u8) { s.bytes[(b >> 6).to_u64()] |= 1u64 << (b & 63) }
+
+pub fn Set.drop_byte(mut s: Set, b: u8) { s.bytes[(b >> 6).to_u64()] &= ~(1u64 << (b & 63)) }
+
+/// Adds the characters from `lo` to `hi`.
+pub fn Set.add_range(mut s: Set, lo: u32, hi: u32) { s.ranges.push(Range { lo, hi }) }
+
+pub fn Set.add_class(mut s: Set, k: bsed.locale.Class) {
+    let folds = s.fold && (k == .Upper || k == .Lower)
+    s.classes.push(if folds { .Alpha } else { k })
+}
+
+pub fn Set.negate(mut s: Set) { s.negated = true }
+
+/// Whether the set has a character, going by what it's made of.
+pub fn Set.has(s: Set, l: bsed.locale.Locale, code: u32) -> bool needs { bsed.locale.C } {
+    let c = if s.fold { l.upper(code) } else { code }
+    let found = false
+    for r in s.ranges { if c >= r.lo && c <= r.hi { found = true } }
+    if !found { for k in s.classes { if l.is(c, k) { found = true } } }
+    found != s.negated
+}
+
+/// Works out which bytes are in the set, once it's complete. Bytes that aren't characters never are.
+pub fn Set.finish(mut s: Set, l: bsed.locale.Locale) needs { bsed.locale.C } {
+    let many = l.encoding == .Utf8 || l.encoding == .Multi
+    for b in 0..if many { 128u64 } else { 256u64 } {
+        let one: [u8; 1] = [b.to_u8()]
+        let c = l.char_at(one, 0, 1).code
+        if c != bsed.locale.NONE && s.has(l, c) { s.add_byte(b.to_u8()) }
+    }
+    s.wide = many && (s.negated || !s.classes.is_empty() || s.fold)
+    if many { for r in s.ranges { if r.hi >= 0x80 { s.wide = true } } }
+    s.all = s.wide && s.negated && s.classes.is_empty()
+    if s.all { for r in s.ranges { if r.hi >= 0x80 || s.fold { s.all = false } } }
+}
+
+/// Every character, or every one but a newline.
+pub fn Set.any(l: bsed.locale.Locale, newline: bool) -> Set needs { bsed.locale.C } {
+    let s = Set.new(false)
+    s.negate()
+    s.finish(l)
+    if !newline { s.drop_byte('\n') }
+    s
+}
+
+pub fn Set.is_same(a: Set, b: Set) -> bool {
+    if a.bytes[0] != b.bytes[0] || a.bytes[1] != b.bytes[1] || a.bytes[2] != b.bytes[2] || a.bytes[3] != b.bytes[3] { return false }
+    if a.wide != b.wide || a.all != b.all { return false }
+    if !a.wide || a.all { return true }
+    if a.negated != b.negated || a.fold != b.fold || a.ranges.len() != b.ranges.len() || a.classes.len() != b.classes.len() { return false }
+    for i in 0..a.ranges.len() { if a.ranges[i].lo != b.ranges[i].lo || a.ranges[i].hi != b.ranges[i].hi { return false } }
+    for i in 0..a.classes.len() { if a.classes[i] != b.classes[i] { return false } }
+    true
+}
+
+/// How many bytes are in the set.
+pub fn Set.count(s: Set) -> u64 { s.bytes[0].popcount() + s.bytes[1].popcount() + s.bytes[2].popcount() + s.bytes[3].popcount() }

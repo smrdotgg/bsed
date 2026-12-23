@@ -1,0 +1,239 @@
+/// The command line: GNU `sed`'s options, and its complaints.
+namespace bsed.cli
+
+@derive(Copy, Eq)
+pub enum Task { Edit, Help, Version }
+
+/// Everything the command line said.
+pub struct Line {
+    pub task: Task
+    pub pieces: Vec<bsed.parse.Piece>
+    pub files: Vec<std.bytes.Bytes>
+    pub o: bsed.machine.Options
+    /// What is wrong with it. The script before that comes first if it is wrong too.
+    pub wrong: Option<bsed.fault.Fault>
+}
+
+@derive(Copy, Eq)
+priv enum Argument { None, Needed, Optional }
+
+priv struct Long { name: str, letter: u8, argument: Argument }
+
+// Letters for options that have none.
+const DEBUG: u8 = 1
+const FOLLOW: u8 = 2
+const POSIX: u8 = 3
+const SANDBOX: u8 = 4
+const HELP: u8 = 5
+const VERSION: u8 = 6
+
+/// In the order that GNU `sed` lists them when a name could mean several.
+const LONGS: [Long; 18] = [
+    Long { name: "binary", letter: 'b', argument: .None },
+    Long { name: "regexp-extended", letter: 'E', argument: .None },
+    Long { name: "debug", letter: DEBUG, argument: .None },
+    Long { name: "expression", letter: 'e', argument: .Needed },
+    Long { name: "file", letter: 'f', argument: .Needed },
+    Long { name: "in-place", letter: 'i', argument: .Optional },
+    Long { name: "line-length", letter: 'l', argument: .Needed },
+    Long { name: "null-data", letter: 'z', argument: .None },
+    Long { name: "zero-terminated", letter: 'z', argument: .None },
+    Long { name: "quiet", letter: 'n', argument: .None },
+    Long { name: "posix", letter: POSIX, argument: .None },
+    Long { name: "silent", letter: 'n', argument: .None },
+    Long { name: "sandbox", letter: SANDBOX, argument: .None },
+    Long { name: "separate", letter: 's', argument: .None },
+    Long { name: "unbuffered", letter: 'u', argument: .None },
+    Long { name: "version", letter: VERSION, argument: .None },
+    Long { name: "help", letter: HELP, argument: .None },
+    Long { name: "follow-symlinks", letter: FOLLOW, argument: .None },
+]
+
+/// Where `l` breaks lines unless told otherwise.
+const WIDTH: u64 = 70
+
+/// What has been read so far.
+priv struct Reading {
+    line: Line
+    script: bsed.parse.Options
+    /// How many pieces of the script came from `-e`.
+    count: u64
+}
+
+priv fn bytes_of(d: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(d)
+    b
+}
+
+priv fn text_of(d: [u8]) -> str { std.text.from_utf8_lossy(d) }
+
+priv fn misused(text: str) -> bsed.fault.Fault { bsed.fault.Fault.new(text, bsed.fault.USAGE).with_usage() }
+
+/// The number at the start of `d`. Anything else, or a negative number, is 0.
+@overflow(wrap)
+priv fn number_of(d: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < d.len() && std.bytes.is_space(d[i]) { i += 1 }
+    if i < d.len() && d[i] == '+' { i += 1 }
+    let n: u64 = 0
+    while i < d.len() && d[i] >= '0' && d[i] <= '9' {
+        n = n * 10 + (d[i] - '0').to_u64()
+        i += 1
+    }
+    n
+}
+
+/// Finds an option by its name or the start of it.
+priv fn find_long(name: [u8], whole: [u8]) -> Long fails { bsed.fault.Fault } {
+    let found: Vec<u64> = []
+    for i in 0..LONGS.len() {
+        if std.bytes.eq(LONGS[i].name, name) { return LONGS[i].clone() }
+        if std.bytes.starts_with(LONGS[i].name, name) { found.push(i) }
+    }
+    if found.len() == 1 { return LONGS[found[0]].clone() }
+    if found.is_empty() { return fail misused("unrecognized option '${text_of(whole)}'") }
+    let list = ""
+    for i in found { list = "$list '--${LONGS[i].name}'" }
+    fail misused("option '${text_of(whole)}' is ambiguous; possibilities:$list")
+}
+
+/// Reads a script from a file.
+priv fn load(name: [u8]) -> std.bytes.Bytes needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    let raw = 0
+    if !std.bytes.eq(name, "-") {
+        raw = match try { bsed.posix.open(name, std.os.O_RDONLY, 0)? } {
+            .Ok(r) => r
+            .Err(e) => return fail bsed.fault.Fault.io("couldn't open file ", name, "", e)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let part: Vec<u8> = Vec.filled(1 << 16, 0)
+    // A directory is an empty script.
+    while try { bsed.posix.read(raw, mut part[..])? } is .Ok(n) && n > 0 { out.push_bytes(part[0..n]) }
+    bsed.posix.close(raw)
+    out
+}
+
+priv fn Reading.add_script(mut r: Reading, d: [u8]) {
+    r.count += 1
+    r.line.o.origin = "-e expression #${r.count}, char 0"
+    r.line.pieces.push(bsed.parse.Piece { text: bytes_of(d), file: .None, o: r.script })
+}
+
+/// Acts on one option. True if the rest doesn't matter any more.
+priv fn Reading.apply(mut r: Reading, letter: u8, d: [u8]) -> bool needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    match letter {
+        'b' => {}
+        'E' | 'r' => r.script.extended = true
+        'e' => r.add_script(d)
+        'f' => {
+            let text = load(d)?
+            r.line.o.origin = "file ${text_of(d)} line ${1 + std.bytes.count_byte(text.view_of(), '\n')}"
+            r.line.pieces.push(bsed.parse.Piece { text, file: .Some(bytes_of(d)), o: r.script })
+        }
+        'i' => {
+            r.line.o.separate = true
+            r.line.o.in_place = .Some(bytes_of(d))
+        }
+        'l' => r.line.o.width = number_of(d)
+        'n' => r.line.o.quiet = true
+        's' => r.line.o.separate = true
+        'u' => r.line.o.unbuffered = true
+        'z' => {
+            r.line.o.delim = 0
+            r.script.delim = 0
+        }
+        DEBUG => r.line.o.debug = true
+        FOLLOW => r.line.o.follow = true
+        POSIX => {
+            r.line.o.posix = true
+            r.line.o.strict = true
+            r.script.posix = true
+        }
+        SANDBOX => r.script.sandbox = true
+        HELP => {
+            r.line.task = .Help
+            return true
+        }
+        VERSION => {
+            r.line.task = .Version
+            return true
+        }
+        _ => return fail misused("")
+    }
+    false
+}
+
+const PLAIN_LETTERS: str = "bErnsuz"
+
+/// Reads the command line.
+pub fn read(args: Vec<std.bytes.Bytes>) -> Line needs { std.os.Libc, std.sys.Env, bsed.locale.C } {
+    let strict = std.sys.Env.var_bytes("POSIXLY_CORRECT").is_some()
+    let width = if std.sys.Env.var_bytes("COLS") is .Some(c) { number_of(c.view_of()) } else { 0 }
+    let o = bsed.machine.Options {
+        quiet: false, separate: false, in_place: .None, follow: false, strict, posix: false, debug: false, unbuffered: false,
+        width: if width > 1 { width - 1 } else { WIDTH }, delim: '\n', origin: "",
+    }
+    let r = Reading {
+        line: Line { task: .Edit, pieces: [], files: [], o, wrong: .None },
+        script: bsed.parse.Options { extended: false, posix: false, lenient: strict, sandbox: false, delim: '\n' }, count: 0,
+    }
+    if try { r.read_all(args, strict)? } is .Err(f) { r.line.wrong = .Some(f) }
+    r.line
+}
+
+priv fn Reading.read_all(mut r: Reading, args: Vec<std.bytes.Bytes>, strict: bool) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    let i: u64 = 0
+    let n = args.len()
+    let rest = false
+    let operands: Vec<std.bytes.Bytes> = []
+    while i < n {
+        let arg = args[i].clone()
+        let a = arg.view_of()
+        i += 1
+        if rest || a.len() < 2 || a[0] != '-' {
+            // A strict POSIX command line has only operands after the first one.
+            if strict { rest = true }
+            operands.push(arg)
+        } else if std.bytes.eq(a, "--") { rest = true } else if a[1] == '-' {
+            let eq = std.bytes.find_byte(a, 2, a.len(), '=')
+            let has = eq < a.len()
+            let l = find_long(a[2..eq], a)?
+            if has && l.argument == .None { return fail misused("option '--${l.name}' doesn't allow an argument") }
+            let value = std.bytes.Bytes.new()
+            if has { value.push_bytes(a[eq + 1..]) } else if l.argument == .Needed {
+                if i == n { return fail misused("option '--${l.name}' requires an argument") }
+                value = args[i].clone()
+                i += 1
+            }
+            if r.apply(l.letter, value.view_of())? { return }
+        } else {
+            let at: u64 = 1
+            while at < a.len() {
+                let c = a[at]
+                at += 1
+                if std.bytes.find_byte(PLAIN_LETTERS, 0, PLAIN_LETTERS.len(), c) < PLAIN_LETTERS.len() {
+                    let _ = r.apply(c, "")?
+                    continue
+                }
+                let one: [u8; 1] = [c]
+                if c != 'e' && c != 'f' && c != 'l' && c != 'i' && c != 'V' {
+                    return fail bsed.fault.Fault.about("invalid option -- '", one, "'", bsed.fault.USAGE).with_usage()
+                }
+                let value = bytes_of(a[at..])
+                if value.is_empty() && c != 'i' {
+                    if i == n { return fail misused("option requires an argument -- '${text_of(one)}'") }
+                    value = args[i].clone()
+                    i += 1
+                }
+                let _ = r.apply(c, value.view_of())?
+                break
+            }
+        }
+    }
+    for f in operands {
+        if r.line.pieces.is_empty() { r.add_script(f.view_of()) } else { r.line.files.push(f.clone()) }
+    }
+    if r.line.pieces.is_empty() { return fail misused("") }
+}

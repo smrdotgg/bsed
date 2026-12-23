@@ -1,0 +1,112 @@
+/// A script once it's read: commands in a row, with jumps instead of blocks.
+namespace bsed.script
+
+/// Stands for whatever pattern was used last.
+pub const AGAIN: u32 = std.u32.MAX
+
+/// Which line a command is for, or where its range starts.
+@derive(Copy)
+pub enum From {
+    Always
+    /// Line 0 is the time before the first line.
+    Line { n: u64 }
+    Step { first: u64, by: u64 }
+    Last
+    /// Lines that match a pattern, by its place in [[Script.regexes]].
+    Match { which: u32 }
+}
+
+/// Where a range ends.
+@derive(Copy)
+pub enum To {
+    /// It isn't a range.
+    Nowhere
+    Line { n: u64 }
+    /// So many lines further on.
+    More { n: u64 }
+    /// At the next line whose number this divides.
+    Multiple { n: u64 }
+    /// At the next line out of `first`, `first + by` and so on.
+    Step { first: u64, by: u64 }
+    Last
+    Match { which: u32 }
+}
+
+pub struct Command {
+    pub from: From
+    pub to: To
+    pub negated: bool
+    pub name: u8
+    /// Where to go on for `b`, `t` and `T`, and for `{` when it isn't entered.
+    pub target: u64
+    /// The number after `q`, `Q`, `l` or `L`.
+    pub number: Option<u64>
+    /// Text, a file name, a label or a shell command.
+    pub text: std.bytes.Bytes
+    /// Which edit, map, output or line-wise input it uses.
+    pub which: u64
+}
+
+/// What to do to the case of the text that follows in a replacement.
+@derive(Copy, Eq)
+pub enum Turn { Keep, Upper, Lower, NextUpper, NextLower }
+
+/// A piece of a replacement: a text, then what a group matched, then a change of case.
+pub struct Part {
+    pub text: std.bytes.Bytes
+    pub group: Option<u32>
+    pub turn: Option<Turn>
+}
+
+@derive(Copy, Eq)
+pub enum Print { No, Before, After }
+
+/// What `s` does.
+pub struct Edit {
+    pub regex: u32
+    pub parts: Vec<Part>
+    pub every: bool
+    /// The first match to replace, counting from 1.
+    pub number: u64
+    pub print: Print
+    pub run: bool
+    pub output: Option<u64>
+    /// The highest group in the replacement.
+    pub groups: u32
+}
+
+/// What `y` does.
+pub struct Mapping {
+    pub bytes: [u8; 256]
+    /// What replaces what if some characters take several bytes.
+    pub wide: Vec<(std.bytes.Bytes, std.bytes.Bytes)>
+    /// The two sides, for `--debug`.
+    pub from: std.bytes.Bytes
+    pub to: std.bytes.Bytes
+}
+
+/// A pattern as it was written, for `--debug`.
+pub struct Source {
+    pub text: std.bytes.Bytes
+    pub fold: bool
+    pub multiline: bool
+    /// It has only ever told whether something matches.
+    pub bare: bool
+}
+
+pub struct Script {
+    pub commands: Vec<Command>
+    pub regexes: Vec<bsed.regex.Regex>
+    pub sources: Vec<Source>
+    pub edits: Vec<Edit>
+    pub maps: Vec<Mapping>
+    /// Files that `w`, `W` and `s///w` write, and files that `R` reads by the line.
+    pub outputs: Vec<std.bytes.Bytes>
+    pub readers: Vec<std.bytes.Bytes>
+    /// It starts with `#n`.
+    pub quiet: bool
+}
+
+pub fn Script.new() -> Script {
+    Script { commands: [], regexes: [], sources: [], edits: [], maps: [], outputs: [], readers: [], quiet: false }
+}

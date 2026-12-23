@@ -1,0 +1,222 @@
+/// Finding out what the groups of a match took.
+///
+/// First the match is read backwards, noting at each position which states of the graph can still
+/// get to its end. Then one walk forward takes the first way at every fork that can. That is how
+/// the C library picks one of the ways to match, and neither pass ever has to go back.
+namespace bsed.track
+
+/// Where the walk goes next from some state: `to` takes something, after `acts[from..upto]`.
+@derive(Copy)
+priv struct Move { to: u32, from: u32, upto: u32 }
+
+pub struct Tracker {
+    auto: bsed.auto.Auto
+    path: Vec<u32>
+    moves: Vec<Move>
+    /// States that open or close a group.
+    acts: Vec<u32>
+    /// Moves by backward state, where the walk is, and the side before it. 0 isn't known yet.
+    plan: Vec<u32>
+    /// Numbers for the states that a walk can be at after taking something.
+    spots: Vec<u32>
+    spot_count: u64
+    per_spot: u64
+    age: u64
+    /// States on the way so far, and states that lead somewhere.
+    seen: Vec<u32>
+    live: Vec<u32>
+    stamp: u32
+    queue: Vec<u32>
+    kept: Vec<u64>
+}
+
+/// One that isn't for any pattern yet.
+pub fn Tracker.blank() -> Tracker {
+    Tracker {
+        auto: bsed.auto.Auto.blank(), path: [], moves: [], acts: [], plan: [], spots: [], spot_count: 0, per_spot: 1, age: 0,
+        seen: [], live: [], stamp: 0, queue: [], kept: [],
+    }
+}
+
+@inline(always)
+pub fn Tracker.is_ready(t: Tracker) -> bool { t.auto.ready }
+
+/// Makes a blank tracker one for `n`.
+@cold
+pub fn Tracker.prepare(mut t: Tracker, n: bsed.nfa.Nfa, l: bsed.locale.Locale, wordy: bool) needs { bsed.locale.C } {
+    t.auto.prepare(n, l, wordy, true, false, 256)
+    let spots: Vec<u32> = Vec.filled(n.states.len(), 0)
+    let is_spot: Vec<bool> = Vec.filled(n.states.len(), false)
+    is_spot[n.start.to_u64()] = true
+    for s in n.states { if s.takes() { is_spot[s.next.to_u64()] = true } }
+    let count: u32 = 0
+    for i in 0..n.states.len() {
+        if is_spot[i] {
+            spots[i] = count
+            count += 1
+        }
+    }
+    t.moves.push(Move { to: 0, from: 0, upto: 0 })
+    t.spots = spots
+    t.spot_count = count.to_u64()
+    t.per_spot = if n.has_conditions { 4 } else { 1 }
+    t.seen = Vec.filled(n.states.len(), 0)
+    t.live = Vec.filled(n.states.len(), 0)
+}
+
+/// Fills `groups` with where each group of the match `from..to` starts and ends. False if it can't
+/// tell.
+pub fn Tracker.track(mut t: Tracker, n: bsed.nfa.Nfa, d: [u8], lo: u64, hi: u64, from: u64, to: u64, mut groups: Vec<u64>) -> bool needs { bsed.locale.C } {
+    t.auto.tidy()
+    if t.age != t.auto.age {
+        t.age = t.auto.age
+        t.plan.clear()
+        t.moves.truncate(1)
+        t.acts.clear()
+    }
+    for g in mut groups { g = bsed.auto.NOWHERE }
+    groups[0] = from
+    groups[1] = to
+    let len = to - from
+    if t.path.len() < len + 1 { for _ in t.path.len()..len + 1 { t.path.push(0) } }
+    let s = t.auto.start(n, if to < hi { t.auto.side_of(d[to]) } else { .Edge })
+    t.path[len] = s
+    let i = len
+    while i > 0 {
+        i = retrace(t.auto.table.view_of(), t.auto.classes, d[from..to], i, mut s, mut t.path)
+        if i == 0 { break }
+        s = t.auto.step(n, s, d[from + i - 1])
+        if s >= bsed.auto.DEAD { return false }
+        i -= 1
+        t.path[i] = s
+    }
+    t.walk(n, d, lo, from, to, mut groups)
+}
+
+/// Reads backwards for as long as the table knows the way, and returns how far it got.
+@inline(always) @overflow(wrap)
+priv fn retrace(table: [u32], c: [u8; 256], d: [u8], at: u64, mut state: u32, mut path: Vec<u32>) -> u64 {
+    let i = at
+    let s = state
+    while i > 0 {
+        let y = table[(s & bsed.auto.ROW).to_u64() + c[d[i - 1].to_u64()].to_u64()]
+        if y >= bsed.auto.DEAD { break }
+        s = y
+        i -= 1
+        path[i] = s
+    }
+    state = s
+    i
+}
+
+@overflow(wrap)
+priv fn Tracker.walk(mut t: Tracker, n: bsed.nfa.Nfa, d: [u8], lo: u64, from: u64, to: u64, mut groups: Vec<u64>) -> bool {
+    let i = from
+    let x = n.start
+    if n.has_maybe {
+        t.kept.clear()
+        for g in groups { t.kept.push(g) }
+    }
+    loop {
+        let s = t.path[i - from]
+        let row = ((s & bsed.auto.ROW) / t.auto.width).to_u64()
+        let at = (row * t.spot_count + t.spots[x.to_u64()].to_u64()) * t.per_spot
+        let prev: bsed.nfa.Side = if i == lo { .Edge } else if i == from { n.outside(t.auto.side_of(d[i - 1])) } else { t.auto.side_of(d[i - 1]) }
+        if n.has_conditions { at += side_number(prev) }
+        let m = if at < t.plan.len() { t.plan[at] } else { 0 }
+        if m == 0 {
+            m = t.decide(n, s, x, prev)
+            if m == 0 { return false }
+            while t.plan.len() <= at { t.plan.push(0) }
+            t.plan[at] = m
+        }
+        let v = t.moves[m.to_u64()]
+        let k = v.from
+        while k < v.upto {
+            let act = n.states[t.acts[k.to_u64()].to_u64()]
+            let g = act.arg.to_u64() * 2
+            if act.op == .Open {
+                groups[g] = i
+                groups[g + 1] = bsed.auto.NOWHERE
+            } else if !n.has_maybe { groups[g + 1] = i } else { close(act.op, g, i, mut groups, mut t.kept) }
+            k += 1
+        }
+        if v.to == 0 { return i == to }
+        let c = n.states[v.to.to_u64()]
+        let b = d[i]
+        i += if c.op == .Byte || b < 0xC0 || n.sets[c.arg.to_u64()].has_byte(b) { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+        x = c.next
+    }
+}
+
+/// Ends a group at `i`. When something optional took nothing more, what it took before stands.
+pub fn close(op: bsed.nfa.Op, g: u64, i: u64, mut groups: Vec<u64>, mut kept: Vec<u64>) {
+    if groups[g] < i {
+        groups[g + 1] = i
+        for j in 0..groups.len() { kept[j] = groups[j] }
+    } else if op == .CloseMaybe && kept[g] != bsed.auto.NOWHERE {
+        for j in 0..groups.len() { groups[j] = kept[j] }
+    } else { groups[g + 1] = i }
+}
+
+@inline
+priv fn side_number(s: bsed.nfa.Side) -> u64 {
+    match s {
+        .Edge => 0
+        .Newline => 1
+        .Word => 2
+        .Other => 3
+    }
+}
+
+/// Finds the way from `x` to a state that can take what comes next and still match. As in the C
+/// library, it's the first way at every fork that leads to such a state, or the second one if it
+/// has gone the first way already.
+@cold
+priv fn Tracker.decide(mut t: Tracker, n: bsed.nfa.Nfa, s: u32, x: u32, prev: bsed.nfa.Side) -> u32 {
+    let next = t.auto.side[((s & bsed.auto.ROW) / t.auto.width).to_u64()]
+    let base = t.acts.len()
+    t.stamp += 1
+    t.queue.clear()
+    for y in t.auto.items_of(s) {
+        // Some stand for the rest of a character.
+        if y.to_u64() >= n.states.len() { continue }
+        let q = n.states[y.to_u64()]
+        if (q.takes() || q.op == .Match) && t.live[y.to_u64()] != t.stamp {
+            t.live[y.to_u64()] = t.stamp
+            t.queue.push(y)
+        }
+    }
+    while t.queue.try_pop() is .Some(y) {
+        for k in n.bounds[y.to_u64()]..n.bounds[y.to_u64() + 1] {
+            let z = n.before[k.to_u64()]
+            let q = n.states[z.to_u64()]
+            if t.live[z.to_u64()] == t.stamp || (q.op == .Assert && !bsed.nfa.holds(q.arg, prev, next, n.multiline)) { continue }
+            t.live[z.to_u64()] = t.stamp
+            t.queue.push(z)
+        }
+    }
+    let y = x
+    for _ in 0..2 * n.states.len() + 1 {
+        if t.live[y.to_u64()] != t.stamp { return 0 }
+        t.seen[y.to_u64()] = t.stamp
+        let q = n.states[y.to_u64()]
+        match q.op {
+            .Split => {
+                let first = q.next.to_u64()
+                let is_first = t.live[first] == t.stamp && (t.seen[first] != t.stamp || t.live[q.alt.to_u64()] != t.stamp)
+                y = if is_first { q.next } else { q.alt }
+            }
+            .Open | .Close | .CloseMaybe => {
+                t.acts.push(y)
+                y = q.next
+            }
+            .Assert => y = q.next
+            _ => {
+                t.moves.push(Move { to: y, from: base.to_u32(), upto: t.acts.len().to_u32() })
+                return t.moves.len().to_u32() - 1
+            }
+        }
+    }
+    0
+}

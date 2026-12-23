@@ -1,0 +1,751 @@
+/// Reading scripts, with GNU `sed`'s extensions and in its words when something is wrong.
+namespace bsed.parse
+
+/// How to read a piece of the script.
+@derive(Copy)
+pub struct Options {
+    pub extended: bool
+    /// Do without the extensions.
+    pub posix: bool
+    /// Take `[:space:]` for a list of characters.
+    pub lenient: bool
+    /// Refuse commands that run programs or touch files.
+    pub sandbox: bool
+    pub delim: u8
+}
+
+/// A part of the script, from `-e` or from a file. Each has the options given before it.
+pub struct Piece { pub text: std.bytes.Bytes, pub file: Option<std.bytes.Bytes>, pub o: Options }
+
+/// A text that isn't complete at the end of a piece, and goes on in the next one.
+@derive(Copy, Eq)
+priv enum Unfinished {
+    No
+    /// The command and its backslash are all there is.
+    Bare
+    /// The last line ends in a backslash.
+    Line
+}
+
+/// An open `{` and where it is.
+priv struct Block { command: u64, line: u64, file: Option<std.bytes.Bytes>, number: u64 }
+
+priv struct Reader {
+    o: Options
+    l: bsed.locale.Locale
+    s: bsed.script.Script
+    /// The piece being read, how much of it is, and which it is.
+    d: std.bytes.Bytes
+    at: u64
+    file: Option<std.bytes.Bytes>
+    number: u64
+    blocks: Vec<Block>
+    labels: Vec<(std.bytes.Bytes, u64)>
+    unfinished: Unfinished
+    /// Nothing has been read yet.
+    fresh: bool
+}
+
+const LETTERS: str = "=dDgGhHnNpPxzF"
+/// Commands that POSIX doesn't have.
+const EXTRAS: str = "FzevQTRWL"
+
+/// Reads a whole script. What is wrong with the options after it, if anything, comes second to
+/// what is wrong with the pieces.
+pub fn read(pieces: Vec<Piece>, move wrong: Option<bsed.fault.Fault>, l: bsed.locale.Locale) -> bsed.script.Script needs { bsed.locale.C } fails { bsed.fault.Fault } {
+    let r = Reader {
+        o: Options { extended: false, posix: false, lenient: false, sandbox: false, delim: '\n' }, l, s: bsed.script.Script.new(), d: std.bytes.Bytes.new(), at: 0, file: .None, number: 0,
+        blocks: [], labels: [], unfinished: .No, fresh: true,
+    }
+    for p in pieces {
+        r.o = p.o
+        r.d = p.text.clone()
+        r.at = 0
+        r.file = p.file.clone()
+        if p.file.is_none() { r.number += 1 }
+        if r.unfinished != .No {
+            let last = r.s.commands.len() - 1
+            if r.unfinished == .Line { r.s.commands[last].text.push_byte('\n') }
+            r.text(last)?
+        }
+        while r.command()? {}
+    }
+    if move wrong is .Some(f) { return fail f }
+    if r.unfinished == .Line {
+        let last = r.s.commands.len() - 1
+        r.s.commands[last].text.push_byte('\n')
+    }
+    if r.blocks.len() > 0 {
+        // GNU `sed` points nowhere, or in a file at the line of the brace.
+        let last = r.blocks.len() - 1
+        let b = r.blocks[last].line
+        r.file = r.blocks[last].file.clone()
+        r.number = r.blocks[last].number
+        r.at = 0
+        if r.file.is_some() { return fail r.at_line(b, "unmatched `{'") }
+        return fail r.bad("unmatched `{'")
+    }
+    r.link()?
+    r.s
+}
+
+/// Finds out where jumps lead.
+priv fn Reader.link(mut r: Reader) fails { bsed.fault.Fault } {
+    let end = r.s.commands.len()
+    // The last jump that goes nowhere is the one to hear about.
+    for back in 0..end {
+        let i = end - 1 - back
+        let c = r.s.commands[i].name
+        if c != 'b' && c != 't' && c != 'T' { continue }
+        let name = r.s.commands[i].text.clone()
+        let to = end
+        if !name.is_empty() {
+            let found = false
+            // The last label of the name counts.
+            for (label, at) in r.labels {
+                if std.bytes.eq(label.view_of(), name.view_of()) {
+                    to = at
+                    found = true
+                }
+            }
+            if !found { return fail bsed.fault.Fault.about("can't find label for jump to `", name.view_of(), "'", bsed.fault.PANIC) }
+        }
+        r.s.commands[i].target = to
+    }
+}
+
+priv fn Reader.at_line(r: Reader, line: u64, why: str) -> bsed.fault.Fault {
+    let name = if r.file is .Some(f) { f.clone() } else { std.bytes.Bytes.new() }
+    bsed.fault.Fault.about("file ", name.view_of(), " line $line: $why", bsed.fault.USAGE)
+}
+
+/// Something wrong right before `at`.
+priv fn Reader.bad(r: Reader, why: str) -> bsed.fault.Fault {
+    if r.file.is_none() { return bsed.fault.Fault.new("-e expression #${r.number}, char ${r.at}: $why", bsed.fault.USAGE) }
+    let line = 1 + std.bytes.count_byte(r.d.view_range(0, r.at), '\n')
+    r.at_line(line, why)
+}
+
+priv fn Reader.peek(r: Reader) -> Option<u8> { if r.at < r.d.len() { .Some(r.d.byte(r.at)) } else { .None } }
+
+/// Passes over spaces and tabs.
+priv fn Reader.skip_blanks(mut r: Reader) {
+    while r.at < r.d.len() && (r.d.byte(r.at) == ' ' || r.d.byte(r.at) == '\t') { r.at += 1 }
+}
+
+priv fn is_digit(c: Option<u8>) -> bool { if c is .Some(x) { x >= '0' && x <= '9' } else { false } }
+
+/// A number, which wraps around if it's too large.
+@overflow(wrap)
+priv fn Reader.count(mut r: Reader) -> u64 {
+    let n: u64 = 0
+    while is_digit(r.peek()) {
+        n = n * 10 + (r.d.byte(r.at) - '0').to_u64()
+        r.at += 1
+    }
+    n
+}
+
+/// Reads one command. False at the end of the piece.
+priv fn Reader.command(mut r: Reader) -> bool needs { bsed.locale.C } fails { bsed.fault.Fault } {
+    let fresh = r.fresh
+    r.fresh = false
+    while r.at < r.d.len() && (r.d.byte(r.at) == ';' || std.bytes.is_space(r.d.byte(r.at))) { r.at += 1 }
+    if r.at >= r.d.len() { return false }
+    let start = r.at
+    let from: bsed.script.From = .Always
+    let to: bsed.script.To = .Nowhere
+    let given = false
+    if r.address()? is .Some(a) {
+        given = true
+        from = a
+        r.skip_blanks()
+        if r.peek() is .Some(c) && c == ',' {
+            r.at += 1
+            r.skip_blanks()
+            to = r.range_end()?
+        }
+    }
+    r.skip_blanks()
+    let first = false
+    // Line 0 only makes sense with a pattern to look for from there, or for a file to put first.
+    if from is .Line { n } && n == 0 {
+        let fine = if to is .Match { which: _ } { !r.o.posix } else { to is .Nowhere && !r.o.posix && r.peek() is .Some(c) && c == 'r' }
+        if !fine {
+            if r.at < r.d.len() { r.at += 1 }
+            return fail r.bad("invalid usage of line address 0")
+        }
+        if to is .Nowhere { first = true }
+    }
+    let negated = false
+    if r.peek() is .Some(c) && c == '!' {
+        negated = true
+        r.at += 1
+        r.skip_blanks()
+        if r.peek() is .Some(x) && x == '!' {
+            r.at += 1
+            return fail r.bad("multiple `!'s")
+        }
+    }
+    let .Some(name) = r.peek() else { return fail r.bad("missing command") }
+    r.at += 1
+    if first { from = .Line { n: 1 } }
+    let has_from = given
+    let has_to = !(to is .Nowhere)
+    let i = r.s.commands.len()
+    let c = bsed.script.Command { from, to, negated, name, target: 0, number: if first { .Some(0) } else { .None }, text: std.bytes.Bytes.new(), which: 0 }
+    if r.o.posix && EXTRAS.contains(shown(name)) && name < 0x80 { return fail r.unknown(name) }
+    match name {
+        '#' => {
+            if has_from { return fail r.bad("comments don't accept any addresses") }
+            // POSIX only means a line of its own, but GNU `sed` lets anything follow.
+            if fresh && start == 0 && r.peek() is .Some(x) && x == 'n' { r.s.quiet = true }
+            r.at = std.bytes.find_byte(r.d.view_of(), r.at, r.d.len(), '\n')
+            return true
+        }
+        ':' => {
+            if has_from { return fail r.bad(": doesn't want any addresses") }
+            r.skip_blanks()
+            c.text = r.label()
+            if c.text.is_empty() { return fail r.bad("\":\" lacks a label") }
+            r.labels.push((c.text.clone(), i))
+            r.s.commands.push(c)
+        }
+        '{' => {
+            let line = 1 + std.bytes.count_byte(r.d.view_range(0, r.at), '\n')
+            r.blocks.push(Block { command: i, line, file: r.file.clone(), number: r.number })
+            r.s.commands.push(c)
+        }
+        '}' => {
+            if r.blocks.is_empty() { return fail r.bad("unexpected `}'") }
+            if has_from { return fail r.bad("`}' doesn't want any addresses") }
+            let b = r.blocks[r.blocks.len() - 1].command
+            r.blocks.truncate(r.blocks.len() - 1)
+            r.s.commands[b].target = i
+            r.end()?
+            r.s.commands.push(c)
+        }
+        'a' | 'i' | 'c' => {
+            if r.o.posix && has_to && name != 'c' { return fail r.bad("command only uses one address") }
+            r.skip_blanks()
+            let .Some(x) = r.peek() else { return fail r.bad("expected \\ after `a', `c' or `i'") }
+            if x == '\\' {
+                r.at += 1
+                if r.at >= r.d.len() {
+                    if r.o.posix { return fail r.bad("incomplete command") }
+                    r.unfinished = .Bare
+                    r.s.commands.push(c)
+                    return false
+                }
+                if r.d.byte(r.at) == '\n' { r.at += 1 }
+            } else if r.o.posix {
+                r.at += 1
+                return fail r.bad("expected \\ after `a', `c' or `i'")
+            }
+            r.s.commands.push(c)
+            r.text(i)?
+        }
+        'e' => {
+            if r.o.sandbox { return fail r.barred() }
+            r.skip_blanks()
+            if r.peek() is .Some(x) && x == '\\' {
+                r.at += 1
+                if r.peek() is .Some(y) && y == '\n' { r.at += 1 }
+            }
+            let more = r.at < r.d.len() && r.d.byte(r.at) != '\n'
+            r.s.commands.push(c)
+            if more { r.text(i)? }
+        }
+        'r' | 'R' | 'w' | 'W' => {
+            if r.o.posix && has_to && name == 'r' { return fail r.bad("command only uses one address") }
+            if r.o.sandbox { return fail r.barred() }
+            c.text = r.file_name()?
+            if name == 'R' { c.which = place_of(mut r.s.readers, c.text) }
+            if name == 'w' || name == 'W' { c.which = place_of(mut r.s.outputs, c.text) }
+            r.s.commands.push(c)
+        }
+        'q' | 'Q' | 'l' | 'L' => {
+            if has_to && (r.o.posix || name == 'q' || name == 'Q') { return fail r.bad("command only uses one address") }
+            r.skip_blanks()
+            if !r.o.posix && is_digit(r.peek()) { c.number = .Some(r.count()) }
+            r.end()?
+            r.s.commands.push(c)
+        }
+        'b' | 't' | 'T' => {
+            r.skip_blanks()
+            c.text = r.label()
+            r.s.commands.push(c)
+        }
+        's' => {
+            c.which = r.edit()?
+            r.s.commands.push(c)
+        }
+        'y' => {
+            c.which = r.mapping()?
+            r.end()?
+            r.s.commands.push(c)
+        }
+        'v' => {
+            r.skip_blanks()
+            let v = r.label()
+            if !is_known_version(v.view_of()) { return fail r.bad("expected newer version of sed") }
+        }
+        _ => {
+            if name >= 0x80 || !LETTERS.contains(shown(name)) { return fail r.unknown(name) }
+            if r.o.posix && has_to && name == '=' { return fail r.bad("command only uses one address") }
+            r.end()?
+            r.s.commands.push(c)
+        }
+    }
+    true
+}
+
+priv fn shown(c: u8) -> str {
+    let one = std.bytes.Bytes.new()
+    one.push_byte(c)
+    one.into_str_lossy()
+}
+
+priv fn Reader.unknown(r: Reader, name: u8) -> bsed.fault.Fault {
+    let one: [u8; 1] = [name]
+    let line = 1 + std.bytes.count_byte(r.d.view_range(0, r.at), '\n')
+    match r.file {
+        .Some(f) => {
+            let before = std.bytes.Bytes.new()
+            before.push_bytes(f.view_of())
+            before.push_str(" line $line: unknown command: `")
+            before.push_byte(name)
+            bsed.fault.Fault.about("file ", before.view_of(), "'", bsed.fault.USAGE)
+        }
+        .None => bsed.fault.Fault.about("-e expression #${r.number}, char ${r.at}: unknown command: `", one, "'", bsed.fault.USAGE)
+    }
+}
+
+priv fn Reader.barred(r: Reader) -> bsed.fault.Fault { r.bad("e/r/w commands disabled in sandbox mode") }
+
+/// Where a name is in a list. Adds it if it isn't there yet.
+priv fn place_of(mut names: Vec<std.bytes.Bytes>, name: std.bytes.Bytes) -> u64 {
+    for i in 0..names.len() { if std.bytes.eq(names[i].view_of(), name.view_of()) { return i } }
+    names.push(name.clone())
+    names.len() - 1
+}
+
+/// Whether `v` isn't later than the version of GNU `sed` that this stands in for. Numbers in it
+/// compare by value.
+priv fn is_known_version(v: [u8]) -> bool {
+    let ours = "4.9"
+    let i: u64 = 0
+    while i < v.len() && i < ours.len() && v[i] == ours.byte(i) { i += 1 }
+    if i == v.len() { return true }
+    if i == ours.len() { return false }
+    // Of two numbers the longer one is greater, unless it starts here with a zero.
+    let a = digits_from(v, i)
+    let b = digits_from(std.bytes.of_str(ours).view_of(), i)
+    if a > 0 && b > 0 && a != b && (i > 0 && is_digit(.Some(v[i - 1])) || v[i] != '0') { return a < b }
+    v[i] < ours.byte(i)
+}
+
+priv fn digits_from(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() && is_digit(.Some(d[i])) { i += 1 }
+    i - from
+}
+
+/// The end of a command: a new line, a semicolon, or something that starts by itself.
+priv fn Reader.end(mut r: Reader) fails { bsed.fault.Fault } {
+    r.skip_blanks()
+    let .Some(c) = r.peek() else { return }
+    if c == '}' || c == '#' { return }
+    r.at += 1
+    if c != '\n' && c != ';' { return fail r.bad("extra characters after command") }
+}
+
+priv fn Reader.label(mut r: Reader) -> std.bytes.Bytes {
+    let from = r.at
+    while r.at < r.d.len() {
+        let c = r.d.byte(r.at)
+        if std.bytes.is_space(c) || c == ';' || c == '#' || c == '}' { break }
+        r.at += 1
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(r.d.view_range(from, r.at))
+    out
+}
+
+priv fn Reader.file_name(mut r: Reader) -> std.bytes.Bytes fails { bsed.fault.Fault } {
+    r.skip_blanks()
+    let end = std.bytes.find_byte(r.d.view_of(), r.at, r.d.len(), '\n')
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(r.d.view_range(r.at, end))
+    r.at = std.num.min(end + 1, r.d.len())
+    if out.is_empty() { return fail r.bad("missing filename in r/R/w/W commands") }
+    out
+}
+
+/// Reads the text of command `i` up to the end of a line that has no backslash there.
+priv fn Reader.text(mut r: Reader, i: u64) fails { bsed.fault.Fault } {
+    r.unfinished = .No
+    let n = r.d.len()
+    while r.at < n {
+        let c = r.d.byte(r.at)
+        r.at += 1
+        if c == '\n' { break }
+        if c != '\\' {
+            r.s.commands[i].text.push_byte(c)
+            continue
+        }
+        if r.at >= n {
+            r.unfinished = .Line
+            return
+        }
+        let at = r.at
+        let e = try { bsed.escape.read(r.d.view_of(), mut at)? }
+        match e {
+            .Ok(.Some(x)) => {
+                r.s.commands[i].text.push_byte(x)
+                r.at = at
+            }
+            .Ok(.None) => {
+                r.s.commands[i].text.push_byte(r.d.byte(r.at))
+                r.at += 1
+            }
+            .Err(_) => return fail r.recursive()
+        }
+    }
+    r.s.commands[i].text.push_byte('\n')
+}
+
+priv fn Reader.recursive(r: Reader) -> bsed.fault.Fault { r.bad("recursive escaping after \\c not allowed") }
+
+/// The address at `at`, if there is one.
+priv fn Reader.address(mut r: Reader) -> Option<bsed.script.From> needs { bsed.locale.C } fails { bsed.fault.Fault } {
+    let .Some(c) = r.peek() else { return .None }
+    if c == '/' || c == '\\' { return .Some(.Match { which: r.pattern_address()? }) }
+    if c == '$' {
+        r.at += 1
+        return .Some(.Last)
+    }
+    if c == '+' || c == '~' {
+        r.at += 1
+        if r.o.posix { return fail r.unknown(c) }
+        r.skip_blanks()
+        // Without a number, or with 0, this means nothing.
+        if r.count() == 0 { return .Some(.Always) }
+        return fail r.bad("invalid usage of +N or ~N as first address")
+    }
+    if !is_digit(.Some(c)) { return .None }
+    let (first, by) = r.step()
+    .Some(if by == 0 { .Line { n: first } } else { .Step { first, by } })
+}
+
+/// Reads `first`, or `first~by`.
+priv fn Reader.step(mut r: Reader) -> (u64, u64) {
+    let first = r.count()
+    let after = r.at
+    r.skip_blanks()
+    if !r.o.posix && r.peek() is .Some(x) && x == '~' {
+        r.at += 1
+        r.skip_blanks()
+        return (first, r.count())
+    }
+    r.at = after
+    (first, 0)
+}
+
+/// What comes after the comma.
+priv fn Reader.range_end(mut r: Reader) -> bsed.script.To needs { bsed.locale.C } fails { bsed.fault.Fault } {
+    let c = r.peek() ?? 0
+    if c == '/' || c == '\\' { return .Match { which: r.pattern_address()? } }
+    if c == '$' {
+        r.at += 1
+        return .Last
+    }
+    if is_digit(.Some(c)) {
+        let (first, by) = r.step()
+        return if by == 0 { .Line { n: first } } else { .Step { first, by } }
+    }
+    if r.at < r.d.len() { r.at += 1 }
+    if r.o.posix || (c != '+' && c != '~') { return fail r.bad("unexpected `,'") }
+    r.skip_blanks()
+    let n = r.count()
+    if c == '+' { .More { n } } else { .Multiple { n } }
+}
+
+/// Reads `/re/` or `\cREc` with the letters that can follow, and returns its place.
+priv fn Reader.pattern_address(mut r: Reader) -> u32 needs { bsed.locale.C } fails { bsed.fault.Fault } {
+    if r.d.byte(r.at) == '\\' { r.at += 1 }
+    let why = "unterminated address regex"
+    let .Some(delim) = r.delimiter()? else { return fail r.bad(why) }
+    let .Some(raw) = r.until(delim, true) else { return fail r.bad(why) }
+    let fold = false
+    let multiline = false
+    while !r.o.posix {
+        r.skip_blanks()
+        let c = r.peek() ?? 0
+        if c == 'I' { fold = true } else if c == 'M' { multiline = true } else { break }
+        r.at += 1
+    }
+    r.pattern(raw, fold, multiline, true)?
+}
+
+/// The character around the parts of `s`, `y` or an address.
+priv fn Reader.delimiter(mut r: Reader) -> Option<u8> needs { bsed.locale.C } fails { bsed.fault.Fault } {
+    let .Some(c) = r.peek() else { return .None }
+    r.at += 1
+    if c >= 0x80 && r.l.is_start(c) {
+        return fail r.bad("delimiter character is not a single-byte character")
+    }
+    .Some(c)
+}
+
+/// Reads up to `delim` and past it. None if it isn't there. In a pattern, it can stand in a list, and
+/// loses the backslash before it elsewhere.
+priv fn Reader.until(mut r: Reader, delim: u8, pattern: bool) -> Option<std.bytes.Bytes> needs { bsed.locale.C } {
+    let out = std.bytes.Bytes.new()
+    let n = r.d.len()
+    while r.at < n {
+        let c = r.d.byte(r.at)
+        if c == '\n' { return .None }
+        if c >= 0x80 && r.l.encoding == .Multi {
+            let len = r.l.char_at(r.d.view_of(), r.at, n).len
+            out.push_bytes(r.d.view_range(r.at, r.at + len))
+            r.at += len
+            continue
+        }
+        if c == delim {
+            r.at += 1
+            return .Some(out)
+        }
+        if c == '[' && pattern {
+            let end = bsed.syntax.list_end(r.d.view_of(), r.at)
+            let line = std.bytes.find_byte(r.d.view_of(), r.at, end, '\n')
+            out.push_bytes(r.d.view_range(r.at, line))
+            r.at = line
+            continue
+        }
+        r.at += 1
+        if c != '\\' {
+            out.push_byte(c)
+            continue
+        }
+        if r.at >= n { return .None }
+        let x = r.d.byte(r.at)
+        if x != delim || !pattern { out.push_byte(c) }
+        out.push_byte(x)
+        r.at += 1
+    }
+    .None
+}
+
+/// Compiles a pattern and returns its place.
+priv fn Reader.pattern(mut r: Reader, raw: std.bytes.Bytes, fold: bool, multiline: bool, bare: bool) -> u32 needs { bsed.locale.C } fails { bsed.fault.Fault } {
+    if raw.is_empty() {
+        if fold || multiline { return fail r.bad("cannot specify modifiers on empty regexp") }
+        return bsed.script.AGAIN
+    }
+    let text = match try { bsed.escape.in_pattern(raw.view_of(), !r.o.posix)? } {
+        .Ok(t) => t
+        .Err(_) => return fail r.recursive()
+    }
+    let o = bsed.regex.Options { extended: r.o.extended, fold, multiline, posix: r.o.posix, lenient: r.o.lenient, delim: r.o.delim }
+    match try { bsed.regex.Regex.new(text.view_of(), o, r.l)? } {
+        .Ok(x) => r.s.regexes.push(x)
+        .Err(e) => {
+            if e.why == bsed.syntax.BARE_CLASS || e.why == bsed.syntax.ODD_BOUNDS { return fail bsed.fault.Fault.new(e.why, bsed.fault.PANIC) }
+            return fail r.bad(e.why)
+        }
+    }
+    r.s.sources.push(bsed.script.Source { text, fold, multiline, bare })
+    r.s.regexes.len().to_u32() - 1
+}
+
+/// Reads the rest of an `s` command and returns its place.
+priv fn Reader.edit(mut r: Reader) -> u64 needs { bsed.locale.C } fails { bsed.fault.Fault } {
+    let why = "unterminated `s' command"
+    let .Some(delim) = r.delimiter()? else { return fail r.bad(why) }
+    let .Some(raw) = r.until(delim, true) else { return fail r.bad(why) }
+    let .Some(new) = r.until(delim, false) else { return fail r.bad(why) }
+    let e = bsed.script.Edit { regex: 0, parts: [], every: false, number: 0, print: .No, run: false, output: .None, groups: 0 }
+    let fold = false
+    let multiline = false
+    loop {
+        let .Some(c) = r.peek() else { break }
+        if c == '}' || c == '#' { break }
+        r.at += 1
+        if c == '\n' || c == ';' { break }
+        if c == ' ' || c == '\t' { continue }
+        if c == '\r' && r.peek() is .Some(x) && x == '\n' { continue }
+        if c == 'g' {
+            if e.every { return fail r.bad("multiple `g' options to `s' command") }
+            e.every = true
+        } else if c == 'p' {
+            if e.print != .No { return fail r.bad("multiple `p' options to `s' command") }
+            e.print = if e.run { .After } else { .Before }
+        } else if c >= '0' && c <= '9' {
+            if e.number > 0 {
+                return fail r.bad("multiple number options to `s' command")
+            }
+            r.at -= 1
+            e.number = r.count()
+            if e.number == 0 { return fail r.bad("number option to `s' command may not be zero") }
+        } else if c == 'w' {
+            if r.o.sandbox { return fail r.barred() }
+            let name = r.file_name()?
+            e.output = .Some(place_of(mut r.s.outputs, name))
+            break
+        } else if !r.o.posix && (c == 'i' || c == 'I') { fold = true } else if !r.o.posix && (c == 'm' || c == 'M') { multiline = true } else if !r.o.posix && c == 'e' {
+            if r.o.sandbox { return fail r.barred() }
+            e.run = true
+        } else { return fail r.bad("unknown option to `s'") }
+    }
+    if e.number == 0 { e.number = 1 }
+    r.replacement(new.view_of(), delim, mut e)?
+    e.regex = r.pattern(raw, fold, multiline, false)?
+    if e.regex != bsed.script.AGAIN && !r.o.posix {
+        let has = r.s.regexes[e.regex.to_u64()].groups
+        if e.groups > has { return fail r.bad(no_group(e.groups)) }
+    }
+    r.s.edits.push(e)
+    r.s.edits.len() - 1
+}
+
+/// What's wrong with a reference to group `n` when there are fewer.
+pub fn no_group(n: u32) -> str { "invalid reference \\$n on `s' command's RHS" }
+
+/// Takes a replacement apart.
+priv fn Reader.replacement(mut r: Reader, d: [u8], delim: u8, mut e: bsed.script.Edit) needs { bsed.locale.C } fails { bsed.fault.Fault } {
+    let text = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if c >= 0x80 && r.l.encoding == .Multi {
+            let len = r.l.char_at(d, i, d.len()).len
+            text.push_bytes(d[i..i + len])
+            i += len
+            continue
+        }
+        i += 1
+        if c == '&' {
+            e.parts.push(bsed.script.Part { text, group: .Some(0), turn: .None })
+            text = std.bytes.Bytes.new()
+            continue
+        }
+        if c != '\\' {
+            text.push_byte(c)
+            continue
+        }
+        let x = d[i]
+        if x == delim {
+            text.push_byte(x)
+            i += 1
+            continue
+        }
+        if x >= '0' && x <= '9' {
+            let group = (x - '0').to_u32()
+            e.groups = std.num.max(e.groups, group)
+            e.parts.push(bsed.script.Part { text, group: .Some(group), turn: .None })
+            text = std.bytes.Bytes.new()
+            i += 1
+            continue
+        }
+        let turn: Option<bsed.script.Turn> = match x {
+            'L' => .Some(.Lower)
+            'U' => .Some(.Upper)
+            'E' => .Some(.Keep)
+            'l' => .Some(.NextLower)
+            'u' => .Some(.NextUpper)
+            _ => .None
+        }
+        if turn.is_some() && !r.o.posix {
+            e.parts.push(bsed.script.Part { text, group: .None, turn })
+            text = std.bytes.Bytes.new()
+            i += 1
+            continue
+        }
+        match try { bsed.escape.read(d, mut i)? } {
+            .Ok(.Some(y)) => text.push_byte(y)
+            .Ok(.None) => {
+                text.push_byte(x)
+                i += 1
+            }
+            .Err(_) => return fail r.recursive()
+        }
+    }
+    if !text.is_empty() { e.parts.push(bsed.script.Part { text, group: .None, turn: .None }) }
+}
+
+/// Reads the rest of a `y` command and returns its place.
+priv fn Reader.mapping(mut r: Reader) -> u64 needs { bsed.locale.C } fails { bsed.fault.Fault } {
+    let why = "unterminated `y' command"
+    let .Some(delim) = r.delimiter()? else { return fail r.bad(why) }
+    let .Some(old) = r.until(delim, false) else { return fail r.bad(why) }
+    let from = r.characters(old.view_of(), delim)?
+    let .Some(new) = r.until(delim, false) else { return fail r.bad(why) }
+    let to = r.characters(new.view_of(), delim)?
+    if from.len() != to.len() { return fail r.bad("strings for `y' command are different lengths") }
+    let m = bsed.script.Mapping { bytes: [0; 256], wide: [], from: std.bytes.Bytes.new(), to: std.bytes.Bytes.new() }
+    let known: [bool; 256] = [false; 256]
+    for b in 0..256u64 { m.bytes[b] = b.to_u8() }
+    let wide = r.l.encoding == .Multi
+    for i in 0..from.len() { if from[i].len() > 1 || to[i].len() > 1 { wide = true } }
+    let many = r.l.encoding == .Utf8 || r.l.encoding == .Multi
+    for i in 0..from.len() {
+        m.from.push_bytes(from[i].view_of())
+        m.to.push_bytes(to[i].view_of())
+        if wide {
+            m.wide.push((from[i].clone(), to[i].clone()))
+            continue
+        }
+        // Where characters can be wide, the first of several rules for one counts. Else it's the last.
+        let b = from[i].byte(0).to_u64()
+        if !many || !known[b] { m.bytes[b] = to[i].byte(0) }
+        known[b] = true
+    }
+    r.s.maps.push(m)
+    r.s.maps.len() - 1
+}
+
+/// The characters of one side of `y`.
+priv fn Reader.characters(mut r: Reader, d: [u8], delim: u8) -> Vec<std.bytes.Bytes> needs { bsed.locale.C } fails { bsed.fault.Fault } {
+    let out: Vec<std.bytes.Bytes> = []
+    let plain = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '\\' || i + 1 >= d.len() {
+            plain.push_byte(d[i])
+            i += 1
+            continue
+        }
+        i += 1
+        // `\\c` with nothing to go with it is nothing.
+        if d[i] == 'c' && i + 1 == d.len() { break }
+        if d[i] == 'c' && i + 2 < d.len() && d[i + 1] == '\\' && d[i + 2] == delim {
+            plain.push_byte(bsed.escape.control(delim))
+            i += 3
+            continue
+        }
+        if d[i] == delim {
+            plain.push_byte(delim)
+            i += 1
+            continue
+        }
+        match try { bsed.escape.read(d, mut i)? } {
+            .Ok(.Some(x)) => plain.push_byte(x)
+            .Ok(.None) => {
+                plain.push_byte(d[i])
+                i += 1
+            }
+            .Err(_) => return fail r.recursive()
+        }
+    }
+    i = 0
+    let t = plain.view_of()
+    while i < t.len() {
+        let len = r.l.char_at(t, i, t.len()).len
+        let one = std.bytes.Bytes.new()
+        one.push_bytes(t[i..i + len])
+        out.push(one)
+        i += len
+    }
+    out
+}

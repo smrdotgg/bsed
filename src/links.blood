@@ -1,0 +1,34 @@
+/// Symbolic links, for `--follow-symlinks`.
+namespace bsed.links
+
+/// The file that a path leads to in the end.
+pub fn follow(path: [u8]) -> std.bytes.Bytes needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    let at = std.bytes.Bytes.new()
+    at.push_bytes(path)
+    let into = std.bytes.Bytes.zeroed(4096)
+    for _ in 0..40u64 {
+        let st = match try { std.os.lstat_bytes(at.view_of())? } {
+            .Ok(s) => s
+            .Err(e) => return fail bsed.fault.Fault.io("couldn't readlink ", at.view_of(), "", e)
+        }
+        if std.sys.stat_mode(st) & 0o170000 != 0o120000 { return at }
+        let name = std.bytes.to_str(at.view_of()) catch { std.Malformed { .. } => return at }
+        let n = match try {
+            let dir = std.os.DirFd.open_dir(".")?
+            let n = try { std.os.readlinkat(dir, name, mut into.slice_mut(0, into.len()))? }
+            std.os.DirFd.close_quiet(move dir)
+            n?
+        } {
+            .Ok(n) => n
+            .Err(e) => return fail bsed.fault.Fault.io("couldn't readlink ", at.view_of(), "", e)
+        }
+        let link = into.view_range(0, n)
+        let next = std.bytes.Bytes.new()
+        if n > 0 && link[0] != '/' {
+            if std.bytes.rfind_byte(at.view_of(), '/') is .Some(i) { next.push_bytes(at.view_range(0, i + 1)) }
+        }
+        next.push_bytes(link)
+        at = next
+    }
+    return fail bsed.fault.Fault.io("couldn't follow symlink ", path, "", std.os.Errno { code: std.os.ELOOP })
+}

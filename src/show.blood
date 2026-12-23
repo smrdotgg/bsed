@@ -1,0 +1,26 @@
+/// Making bytes visible the way `l` does.
+namespace bsed.show
+
+/// Adds a byte, or the escape for it if it can't be seen.
+pub fn push(c: u8, mut out: std.bytes.Bytes) {
+    let short: u8 = match c {
+        '\\' => '\\'
+        7 => 'a'
+        8 => 'b'
+        9 => 't'
+        10 => 'n'
+        11 => 'v'
+        12 => 'f'
+        13 => 'r'
+        _ => 0
+    }
+    if short != 0 {
+        out.push_byte('\\')
+        out.push_byte(short)
+    } else if c >= ' ' && c < 127 { out.push_byte(c) } else {
+        out.push_byte('\\')
+        out.push_byte('0' + (c >> 6))
+        out.push_byte('0' + ((c >> 3) & 7))
+        out.push_byte('0' + (c & 7))
+    }
+}
