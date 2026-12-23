@@ -72,6 +72,11 @@ pub struct Machine {
     /// been `touched`.
     gaps: Vec<Gap>
     touched: bool
+    /// The same for whole lines and the patterns that they have to be taken one at a time for.
+    lulls: Vec<Gap>
+    /// Where to look for many lines at once again, after that was no use so many times.
+    pause: u64
+    dull: u64
     /// Whether what was in `spare` before had an end of line, which `e` takes over.
     spare_whole: bool
     ranges: Vec<bsed.script.Range>
@@ -177,7 +182,7 @@ pub fn Machine.new(move o: Options, move s: bsed.script.Script, files: Vec<std.b
     Machine {
         o, s, l, program: program.clone(), input: move input, streams: [], main: 0, targets: [], open: Vec.filled(count, false), main_open: false,
         space: bsed.space.Spaces.new(), spare: bsed.page.Page.new(), spare_whole: true, codes: move codes, tables: move tables, swaps: move swaps,
-        gaps: Vec.filled(s.regexes.len(), NO_GAP), touched: false,
+        gaps: Vec.filled(s.regexes.len(), NO_GAP), touched: false, lulls: Vec.filled(s.regexes.len(), NO_GAP), pause: 0, dull: 0,
         ranges: Vec.filled(n, bsed.script.Range { phase: .Idle, end: 0 }), last: bsed.script.AGAIN, replaced: false, later: [], groups: [],
         readers: move readers, draft: .None, failed: false,
         glides, counts, plan: bsed.plan.Plan.none(), tools: move tools, front: bsed.page.Page.new(), back: bsed.page.Page.new(), shared: 0,
@@ -247,6 +252,7 @@ priv fn Machine.open_outputs(mut m: Machine) needs { std.os.Libc, bsed.locale.C,
 priv fn Machine.reset(mut m: Machine) needs { std.os.Libc } {
     m.input.line = 0
     m.plan.until = 0
+    m.pause = 0
     // GNU sed keeps whether what was held ended in a newline.
     m.space.release()
     for i in 0..m.ranges.len() {
@@ -344,6 +350,7 @@ priv fn Machine.next_line(mut m: Machine) -> bool needs { std.os.Libc, std.sys.R
 priv fn Machine.glide(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C } fails { bsed.fault.Fault } {
     while m.input.raw >= 0 || m.input.at < m.input.end {
         let n = m.input.line + 1
+        if n < m.pause { return }
         if n > m.plan.until || m.tools.settled {
             m.tools.settled = false
             m.plan = bsed.plan.make(m.s, m.tools, m.ranges, m.o.quiet, m.o.delim, n)
@@ -351,7 +358,8 @@ priv fn Machine.glide(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed
         if !m.plan.good { return }
         if m.shared != m.input.next && m.plan.is_free && m.plan.until == NOWHERE {
             m.shared = m.input.next
-            m.share()?
+            // Nobody needs to see lines that nothing comes of.
+            if m.plan.drops() && !(m.plan.minds_last && m.counts) { m.input.skip_rest(m.plan.minds_last) } else { m.share()? }
         }
         let end = match try { m.input.whole_lines(m.plan.minds_last)? } {
             .Ok(x) => x
@@ -359,6 +367,14 @@ priv fn Machine.glide(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed
         }
         let at = m.input.at
         if end == at { return }
+        if !m.plan.triggers.is_empty() {
+            end = m.lull(end)
+            let is_long = end - at > 1024
+            m.dull = if is_long { 0 } else { std.num.min(m.dull + 1, 6) }
+            // Taking a few lines here and there isn't worth the trouble.
+            if m.dull > 3 { m.pause = n + (1u64 << m.dull) }
+            if end == at { return }
+        }
         let count: u64 = 0
         if m.plan.until != NOWHERE { end = bsed.bulk.skip_lines(m.input.d.view_of(), at, end, m.plan.until - n + 1, m.o.delim, mut count) } else if m.counts {
             count = std.bytes.count_byte(m.input.d.view_range(at, end), m.o.delim)
@@ -371,6 +387,22 @@ priv fn Machine.glide(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed
         }
         m.input.pass(end, count)
     }
+}
+
+/// How far lines go on up to `end` that don't have to be taken one at a time.
+priv fn Machine.lull(mut m: Machine, end: u64) -> u64 needs { bsed.locale.C } {
+    let at = m.input.at
+    let out = end
+    for r in m.plan.triggers {
+        let i = r.to_u64()
+        let g = m.lulls[i]
+        if g.moves != m.input.moves || g.from > at || g.to <= at {
+            g = Gap { moves: m.input.moves, from: at, to: bsed.flow.next_line(mut m.s.regexes, r, m.input.d.view_of(), at, end, m.o.delim) }
+            m.lulls[i] = g
+        }
+        out = std.num.min(out, g.to)
+    }
+    out
 }
 
 /// Has several threads work on the rest of a large file, except for a last line that is different.
@@ -716,7 +748,10 @@ priv fn Machine.in_range(mut m: Machine, i: u64) -> bool needs { std.os.Libc, st
             .Match { which } => done = m.has_match(which)?
             .Nowhere => {}
         }
-        if done { m.ranges[i].phase = over }
+        if done {
+            m.ranges[i].phase = over
+            m.tools.settled = true
+        }
         return yes
     }
     if from is .Line { n: x } {
@@ -733,6 +768,7 @@ priv fn Machine.in_range(mut m: Machine, i: u64) -> bool needs { std.os.Libc, st
         .Nowhere => n
     }
     m.ranges[i] = bsed.script.Range { phase: if end > n { .Active } else { over }, end }
+    m.tools.settled = true
     true
 }
 

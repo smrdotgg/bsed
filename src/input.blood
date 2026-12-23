@@ -229,6 +229,21 @@ pub fn Input.rest(r: Input, mind_last: bool, least: u64) -> Option<(u64, u64)> n
     .Some((from, start + last + 1))
 }
 
+/// Leaves the rest of the open file unread if that makes no difference, but for the last line with
+/// `mind_last`.
+pub fn Input.skip_rest(mut r: Input, mind_last: bool) needs { std.os.Libc } {
+    if mind_last {
+        if r.rest(true, 2 * CHUNK) is .Some((_, to)) { r.skip_to(to, 0) }
+        return
+    }
+    let .Ok(st) = try { bsed.posix.look(r.raw)? } else { return }
+    let .Some(at) = bsed.posix.place(r.raw) else { return }
+    let size = std.num.max(std.sys.stat_size(st), 0).to_u64()
+    if !bsed.posix.is_regular(st) || at >= size { return }
+    r.at = r.end
+    r.skip_to(size, 0)
+}
+
 /// Goes on at offset `at` of the open file, after `count` lines that were dealt with.
 pub fn Input.skip_to(mut r: Input, at: u64, count: u64) needs { std.os.Libc } {
     bsed.posix.go_to(r.raw, at)

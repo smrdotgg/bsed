@@ -71,6 +71,9 @@ pub fn Stage.new(act: Act) -> Stage {
     }
 }
 
+/// Whether it removes all lines.
+pub fn Stage.is_cut(s: Stage) -> bool { s.act == .Cut && s.guard == ALL && !s.negated && !s.is_range }
+
 /// A piece of a replacement: `len` bytes of text, then a group unless it's `NONE`.
 @derive(Copy)
 priv struct Piece { from: u64, len: u64, group: u32 }
@@ -201,6 +204,14 @@ priv fn find_line(mut rx: Vec<bsed.regex.Regex>, which: u32, d: [u8], at: u64, t
     let from = if m.from <= at { at } else { std.num.max(at, bsed.regex.line_start(d, m.from, delim)) }
     line = bsed.regex.Span { from, to: std.bytes.find_byte(d, m.to, to, delim) + 1 }
     true
+}
+
+/// Where the next line starts that pattern `which` matches, or `to`.
+pub fn next_line(mut rx: Vec<bsed.regex.Regex>, which: u32, d: [u8], at: u64, to: u64, delim: u8) -> u64 needs { bsed.locale.C } {
+    rx[which.to_u64()].begin(false)
+    let c = bsed.hunt.FRESH
+    let line = bsed.regex.Span { from: at, to: at }
+    if find_line(mut rx, which, d, at, to, delim, mut c, mut line) { line.from } else { to }
 }
 
 /// The next lines that the guard matches. False if there are no more.

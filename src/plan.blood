@@ -13,9 +13,14 @@ pub struct Plan {
     pub minds_last: bool
     /// Nothing carries over from one line to the next.
     pub is_free: bool
+    /// Lines that one of these patterns matches have to be taken one at a time after all.
+    pub triggers: Vec<u32>
 }
 
-pub fn Plan.none() -> Plan { Plan { good: false, stages: [], until: 0, minds_last: false, is_free: false } }
+pub fn Plan.none() -> Plan { Plan { good: false, stages: [], until: 0, minds_last: false, is_free: false, triggers: [] } }
+
+/// Whether nothing comes of any of the lines.
+pub fn Plan.drops(p: Plan) -> bool { p.good && p.triggers.is_empty() && p.stages.len() == 1 && p.stages[0].is_cut() }
 
 /// Whether a script has any use for numbers of lines.
 pub fn counts(s: bsed.script.Script) -> bool {
@@ -66,16 +71,72 @@ priv struct Planner {
     printer: u64
     /// Nothing is ever held.
     holds_nothing: bool
+    /// Commands that are left to those who take a line at a time.
+    left: Vec<bool>
+    triggers: Vec<u32>
+}
+
+/// Whether a command, or something in the block it starts, needs lines to be taken one at a time.
+priv fn is_special(s: bsed.script.Script, i: u64, quiet: bool) -> bool {
+    let end = if s.commands[i].name == '{' { s.commands[i].target } else { i + 1 }
+    for k in i..end {
+        let c = s.commands[k]
+        let yes = match c.name {
+            '{' | '}' | ':' | 'y' | 'd' | 'G' => false
+            's' => s.edits[c.which].run || s.edits[c.which].output.is_some()
+            'b' => c.target <= k
+            'p' | 'P' => !quiet && c.name == 'P'
+            'a' | 'i' | 'c' => quiet
+            _ => true
+        }
+        if yes { return true }
+    }
+    false
+}
+
+/// Finds commands that would rule out many lines at once, but are only for lines with a match for
+/// some pattern.
+priv fn Planner.leave(mut p: Planner, s: bsed.script.Script, ranges: Vec<bsed.script.Range>) {
+    let last = bsed.script.AGAIN
+    let i: u64 = 0
+    while i < s.commands.len() {
+        let c = s.commands[i]
+        let end = if c.name == '{' { c.target } else { i + 1 }
+        let truth = p.sees(s, ranges, i)
+        if truth == .No {
+            i = end
+            continue
+        }
+        if c.from is .Match { which } {
+            if which != bsed.script.AGAIN { last = which }
+            let far = match c.to { .Nowhere => false, _ => true }
+            if !c.negated && last != bsed.script.AGAIN && s.regexes[last.to_u64()].is_local() && (truth == .Unclear || is_special(s, i, p.quiet)) && !(far && (ranges[i].phase == .Active || which == bsed.script.AGAIN)) {
+                p.triggers.push(last)
+                for k in i..end { p.left[k] = true }
+                if far { last = bsed.script.AGAIN }
+                i = end
+                continue
+            }
+            if far { last = bsed.script.AGAIN }
+        }
+        // What comes after this has a different text to look at, or may not be reached.
+        match c.name {
+            's' | 'y' | 'G' | 'b' | 't' | 'T' => return
+            _ => {}
+        }
+        i = if c.name == '{' { i + 1 } else { end }
+    }
 }
 
 /// Finds out what to do from line `line` on.
 pub fn make(s: bsed.script.Script, t: bsed.flow.Tools, ranges: Vec<bsed.script.Range>, quiet: bool, delim: u8, line: u64) -> Plan {
-    let p = Planner { line, until: FOREVER, quiet, minds_last: false, is_free: true, broken: false, last: bsed.script.AGAIN, printer: FOREVER, holds_nothing: true }
+    let p = Planner { line, until: FOREVER, quiet, minds_last: false, is_free: true, broken: false, last: bsed.script.AGAIN, printer: FOREVER, holds_nothing: true, left: Vec.filled(s.commands.len(), false), triggers: [] }
+    p.leave(s, ranges)
     let printers: u64 = 0
     for i in 0..s.commands.len() {
         let c = s.commands[i]
         if c.name == 'h' || c.name == 'H' || c.name == 'x' { p.holds_nothing = false }
-        if quiet && (c.name == 'p' || c.name == 'P' || (c.name == 's' && s.edits[c.which].print != .No)) && p.sees(s, ranges, i) != .No {
+        if quiet && !p.left[i] && (c.name == 'p' || c.name == 'P' || (c.name == 's' && s.edits[c.which].print != .No)) && p.sees(s, ranges, i) != .No {
             printers += 1
             p.printer = i
         }
@@ -89,7 +150,8 @@ pub fn make(s: bsed.script.Script, t: bsed.flow.Tools, ranges: Vec<bsed.script.R
             .None => good = false
         }
     }
-    Plan { good, stages: if good { move stages } else { [] }, until: p.until, minds_last: p.minds_last, is_free: p.is_free }
+    let triggers = p.triggers.clone()
+    Plan { good, stages: if good { move stages } else { [] }, until: p.until, minds_last: p.minds_last, is_free: p.is_free && triggers.is_empty(), triggers: move triggers }
 }
 
 /// Whether nothing from command `from` on can be noticed, once everything has been printed.
@@ -212,6 +274,12 @@ priv fn Planner.visit(mut p: Planner, s: bsed.script.Script, t: bsed.flow.Tools,
     while i < to {
         let c = s.commands[i]
         let truth = p.sees(s, ranges, i)
+        if p.left[i] {
+            if c.from is .Match { which } && which != bsed.script.AGAIN { p.last = which }
+            if match c.to { .Nowhere => false, _ => true } { p.last = bsed.script.AGAIN }
+            i = if c.name == '{' { c.target } else { i + 1 }
+            continue
+        }
         if truth == .Unclear { return .None }
         if truth == .No {
             i = if c.name == '{' { c.target } else { i + 1 }
