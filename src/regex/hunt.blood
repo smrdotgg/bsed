@@ -76,6 +76,14 @@ priv fn Needle.is_at(n: Needle, d: [u8], at: u64) -> bool {
     m <= 8 || std.bytes.eq(d[at + 8..at + m], n.text.view_of()[8..])
 }
 
+/// The same as [[Needle.next]] for someone who looks once.
+@inline
+pub fn Needle.first(n: Needle, d: [u8], from: u64, to: u64) -> u64 requires from <= to && to <= d.len() {
+    if n.text.len() == 1 { return std.bytes.find_byte(d, from, to, n.text[0]) }
+    let c = FRESH
+    n.next(d, from, to, mut c)
+}
+
 /// Where the text is next in `d[from..to]`, or `to`.
 @overflow(wrap)
 pub fn Needle.next(n: Needle, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64 requires from <= to && to <= d.len() {
@@ -117,6 +125,10 @@ pub fn Needle.next(n: Needle, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64
         }
         if mask != 0 { continue }
         if base > last { return to }
+        if base + STRIDE + m <= d.len() {
+            mask = ((std.simd.u8x32.load_slice(d, base + k1) == a) & (std.simd.u8x32.load_slice(d, base + k2) == b)).bitmask()
+            continue
+        }
         // Close to the end of the buffer.
         while base <= last {
             if n.is_at(d, base) {
@@ -197,8 +209,9 @@ priv fn nibbles(set: [u64; 4]) -> ([u8; 16], [u8; 16]) {
     (lo, hi)
 }
 
+/// Whether bytes pass at `at`.
 @inline(always)
-priv fn Sieve.passes(s: Sieve, d: [u8], at: u64) -> bool {
+pub fn Sieve.passes(s: Sieve, d: [u8], at: u64) -> bool {
     if at + s.count > d.len() { return false }
     has(s.sets[0], d[at]) && (s.count < 2 || has(s.sets[1], d[at + 1])) && (s.count < 3 || has(s.sets[2], d[at + 2]))
 }

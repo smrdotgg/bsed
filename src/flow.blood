@@ -148,7 +148,13 @@ pub fn Tools.new(s: bsed.script.Script, l: bsed.locale.Locale, delim: u8) -> Too
         upper: bsed.bulk.Table.new(up), lower: bsed.bulk.Table.new(down), are_bytes, are_ascii,
         edits: s.edits.clone(), fillings: [], tables: [], maps: s.maps.clone(), texts: [], l, delim, groups: [], spare: std.bytes.Bytes.new(), settled: false,
     }
-    for e in s.edits { t.fillings.push(filling_of(e, e.regex != bsed.script.AGAIN && s.regexes[e.regex.to_u64()].is_grouped())) }
+    for e in mut t.edits {
+        if e.regex != bsed.script.AGAIN && s.regexes[e.regex.to_u64()].is_grouped() {
+            // The first group is the whole match, and that is easier to come by.
+            for p in mut e.parts { if p.group is .Some(g) && g == 1 { p.group = .Some(0) } }
+        }
+    }
+    for e in t.edits { t.fillings.push(filling_of(e)) }
     for m in s.maps {
         // No line has its own end in it.
         let bytes = m.bytes
@@ -159,8 +165,7 @@ pub fn Tools.new(s: bsed.script.Script, l: bsed.locale.Locale, delim: u8) -> Too
     t
 }
 
-/// `grouped` tells that the first group is the whole match.
-priv fn filling_of(e: bsed.script.Edit, grouped: bool) -> Filling {
+priv fn filling_of(e: bsed.script.Edit) -> Filling {
     let f = Filling { text: std.bytes.Bytes.new(), len: 0, pieces: [], constant: true, has_groups: false, turns: false, every: e.every, number: e.number, swap: .None }
     // How long the texts before and after the match are, if it's there once.
     let before: u64 = 0
@@ -168,7 +173,6 @@ priv fn filling_of(e: bsed.script.Edit, grouped: bool) -> Filling {
     let times: u64 = 0
     for p in e.parts {
         let group = p.group ?? NONE
-        if group == 1 && grouped { group = 0 }
         if group != NONE && group > 0 { f.has_groups = true }
         if times == 0 { before += p.text.len() } else { after += p.text.len() }
         if group == 0 { times += 1 }

@@ -6,8 +6,10 @@ pub struct Slow {
     /// Ways left to try: a state, a position, and how much of `saved` goes with it.
     ways: Vec<Way>
     saved: Vec<u64>
-    /// A bit for each state and position tried, when going there again can't help.
+    /// A bit for each state and position tried, when going there again can't help. The first `used`
+    /// words have some, and the others none.
     tried: Vec<u64>
+    used: u64
     /// States passed since something was last taken.
     via: Vec<u32>
     kept: Vec<u64>
@@ -16,7 +18,7 @@ pub struct Slow {
 @derive(Copy)
 priv struct Way { state: u32, at: u64, saved: u64, via: u64 }
 
-pub fn Slow.new() -> Slow { Slow { ways: [], saved: [], tried: [], via: [], kept: [] } }
+pub fn Slow.new() -> Slow { Slow { ways: [], saved: [], tried: [], used: 0, via: [], kept: [] } }
 
 /// What comes before position `i`.
 pub fn side_before(l: bsed.locale.Locale, newline: u8, d: [u8], lo: u64, i: u64) -> bsed.nfa.Side needs { bsed.locale.C } {
@@ -65,11 +67,8 @@ priv fn Slow.run(mut m: Slow, n: bsed.nfa.Nfa, l: bsed.locale.Locale, fold: bool
     m.kept.clear()
     for g in mut groups { g = bsed.auto.NOWHERE }
     for g in groups { m.kept.push(g) }
-    if !has_back {
-        m.tried.clear()
-        let words = ((hi - from + 1) * count + 63) / 64
-        while m.tried.len() < words { m.tried.push(0) }
-    }
+    for k in 0..m.used { m.tried[k] = 0 }
+    m.used = 0
     let x = n.start
     let i = from
     loop {
@@ -81,6 +80,10 @@ priv fn Slow.run(mut m: Slow, n: bsed.nfa.Nfa, l: bsed.locale.Locale, fold: bool
         }
         if !has_back && !again {
             let bit = (i - from) * count + x.to_u64()
+            if bit / 64 >= m.used {
+                m.used = bit / 64 + 1
+                while m.tried.len() < m.used { m.tried.push(0) }
+            }
             if m.tried[bit / 64] >> (bit % 64) & 1 == 1 { alive = false }
             m.tried[bit / 64] |= 1u64 << (bit % 64)
         }

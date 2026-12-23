@@ -86,7 +86,7 @@ pub struct Machine {
     replaced: bool
     later: Vec<Later>
     groups: Vec<u64>
-    /// Files that `R` reads, opened when first needed.
+    /// Files that `R` reads.
     readers: Vec<Option<bsed.input.Input>>
     draft: Option<Draft>
     /// Many lines at once. It's off if the script or an option rules that out.
@@ -258,7 +258,8 @@ priv fn Machine.run_all(mut m: Machine) -> u8 needs { std.os.Libc, std.tasks.Tas
     if m.failed { bsed.fault.INPUT } else { code }
 }
 
-/// Opens the files that the script writes to.
+/// Opens the files that the script writes to, and those it reads by the line. With `-i`, those are as
+/// they were before.
 priv fn Machine.open_outputs(mut m: Machine) needs { std.os.Libc, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
     m.streams.push(bsed.output.Stream.new(1, "stdout", m.o.unbuffered || bsed.posix.Calls.isatty(1) == 1))
     m.streams.push(bsed.output.Stream.new(2, "stderr", true))
@@ -276,6 +277,13 @@ priv fn Machine.open_outputs(mut m: Machine) needs { std.os.Libc, bsed.locale.C,
             }
             .Err(e) => return fail bsed.fault.Fault.io("couldn't open file ", n, "", e)
         }
+    }
+    for i in 0..m.readers.len() {
+        let name = m.s.readers[i].view_of()
+        let r = bsed.input.Input.new([], true, m.o.delim, false)
+        r.advance()
+        if std.bytes.eq(name, "/dev/stdin") { r.begin(0) } else if try { bsed.posix.open(name, std.os.O_RDONLY, 0)? } is .Ok(raw) { r.begin(raw) }
+        m.readers[i] = .Some(r)
     }
 }
 
@@ -732,7 +740,6 @@ priv fn Machine.print_later(mut m: Machine) needs { std.os.Libc, bsed.locale.C }
 
 /// Copies the file that command `i` names. Nobody hears of one that can't be read.
 priv fn Machine.print_file(mut m: Machine, i: u64) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
-    m.flush_all()?
     let name = m.s.commands[i].text.view_of()
     let raw = if std.bytes.eq(name, "/dev/stdin") { 0 } else {
         match try { bsed.posix.open(name, std.os.O_RDONLY, 0)? } {
@@ -750,14 +757,6 @@ priv fn Machine.print_file(mut m: Machine, i: u64) needs { std.os.Libc, bsed.loc
 
 /// Keeps the next line of a file that `R` reads for later.
 priv fn Machine.read_later(mut m: Machine, which: u64) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
-    if m.readers[which].is_none() {
-        m.flush_all()?
-        let name = m.s.readers[which].view_of()
-        let r = bsed.input.Input.new([], true, m.o.delim, false)
-        r.advance()
-        if std.bytes.eq(name, "/dev/stdin") { r.begin(0) } else if try { bsed.posix.open(name, std.os.O_RDONLY, 0)? } is .Ok(raw) { r.begin(raw) }
-        m.readers[which] = .Some(r)
-    }
     let .Some(r) = std.mem.take(mut m.readers[which]) else { return }
     if r.raw >= 0 && try { r.take(false)? } is .Ok(true) {
         let text = std.bytes.Bytes.new()
@@ -777,7 +776,7 @@ priv fn Machine.has_match(mut m: Machine, which: u32) -> bool needs { bsed.local
     let at = bsed.regex.Span { from: 0, to: 0 }
     m.s.regexes[r].forget()
     let lo = m.space.lo(m.input)
-    m.s.regexes[r].search(m.space.buffer(m.input), lo, m.space.hi(m.input), lo, mut at)
+    m.s.regexes[r].search(m.space.buffer(m.input), lo, m.space.hi(m.input), lo, false, mut at)
 }
 
 /// Whether the current line has nothing that pattern `r` needs. Looking further ahead than the line
@@ -1074,7 +1073,7 @@ priv fn Machine.edit(mut m: Machine, which: u64) -> bool needs { std.os.Libc, bs
     let count: u64 = 0
     let any = false
     m.s.regexes[r].forget()
-    while at <= end && m.s.regexes[r].search(m.space.buffer(m.input), lo, end, at, mut span) {
+    while at <= end && m.s.regexes[r].search(m.space.buffer(m.input), lo, end, at, groups > 0, mut span) {
         let empty = span.from == span.to
         // Nothing doesn't match right after something did.
         if !empty || span.from != last {
@@ -1122,7 +1121,7 @@ priv fn Machine.trace_edit(mut m: Machine, r: u64) needs { std.os.Libc, bsed.loc
     old.push_bytes(m.space.view(m.input))
     let span = bsed.regex.Span { from: 0, to: 0 }
     m.s.regexes[r].forget()
-    if !m.s.regexes[r].search(old.view_of(), 0, old.len(), 0, mut span) { return }
+    if !m.s.regexes[r].search(old.view_of(), 0, old.len(), 0, false, mut span) { return }
     m.s.regexes[r].track(old.view_of(), 0, old.len(), span, mut m.groups)
     m.trace_match(old.view_of())?
 }

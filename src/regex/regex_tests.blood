@@ -11,7 +11,7 @@ priv fn shown(pattern: str, text: str, extended: bool, encoding: bsed.locale.Enc
     let groups: Vec<u64> = []
     let m = NO_SPAN
     let out = ""
-    if r.search(d, 0, len, 0, mut m) {
+    if r.search(d, 0, len, 0, false, mut m) {
         r.track(d, 0, len, m, mut groups)
         for g in 0..groups.len() / 2 {
             if g > 0 { out.push(" ") }

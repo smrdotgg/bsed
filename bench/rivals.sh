@@ -29,9 +29,9 @@ sed-rs-3.0.0() { fetch quinnjr/sed-rs 4c88f55e086ba2fd9ecffb20a27d25437f6dc0e0 &
 busybox-1.38() {
     unpack https://busybox.net/downloads/busybox-1.38.0.tar.bz2 && make -s allnoconfig &&
     sed -i.old -e 's/^# CONFIG_SED is not set/CONFIG_SED=y/' -e 's/^# CONFIG_LFS is not set/CONFIG_LFS=y/' -e 's/^# CONFIG_LONG_OPTS is not set/CONFIG_LONG_OPTS=y/' .config &&
-    (yes '' | make -s oldconfig >/dev/null; true) && make -s -j"$jobs" && cp busybox "$dir/.busybox" && printf '#!/bin/sh\nexec "%s" sed "$@"\n' "$dir/.busybox" > "$dir/busybox-1.38"
+    (yes '' | make -s oldconfig >/dev/null; true) && make -s -j"$jobs" && cp busybox "$dir/busybox-1.38"
 }
-toybox-0.8.15() { unpack https://landley.net/toybox/downloads/toybox-0.8.15.tar.gz && make -s sed && cp sed "$dir/toybox-0.8.15"; }
+toybox-0.8.15() { unpack https://landley.net/toybox/downloads/toybox-0.8.15.tar.gz && make -s defconfig && make -s sed && cp sed "$dir/toybox-0.8.15"; }
 unix-v7() { fetch dspinellis/sed-research-v7 ed1a4492944e128ec8eb0141efc036383b55b69f && make -s && cp sed "$dir/unix-v7"; }
 blood-example() { git clone -q --depth 1 -b v0.0.19 https://github.com/anomalyco/blood "$work/blood" && cd "$work/blood/apps/bsed" && blood build --release -o "$dir/blood-example"; }
 # The BSD one comes with macOS.

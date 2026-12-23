@@ -202,39 +202,36 @@ pub fn Regex.has_need(r: Regex) -> bool { r.literal.is_some() || r.need.is_some(
 
 /// The next place in `d[from..to]` with a text that every match has, or `to`.
 pub fn Regex.next_need(r: Regex, d: [u8], from: u64, to: u64) -> u64 requires from <= to && to <= d.len() {
-    let c = bsed.hunt.FRESH
-    if r.literal.is_some() { r.literal.next(d, from, to, mut c) } else { r.need.next(d, from, to, mut c) }
+    if r.literal.is_some() { r.literal.first(d, from, to) } else { r.need.first(d, from, to) }
 }
 
 /// Whether what a match is depends on what comes before or after it.
 @inline(always)
 pub fn Regex.has_conditions(r: Regex) -> bool { r.n.has_conditions || r.has_back }
 
-/// Finds the first match in the text `d[lo..hi]` that starts at `from` or later.
-pub fn Regex.search(mut r: Regex, d: [u8], lo: u64, hi: u64, from: u64, mut m: Span) -> bool needs { bsed.locale.C } requires lo <= from && from <= hi && hi <= d.len() {
+/// Finds the first match in the text `d[lo..hi]` that starts at `from` or later. `tags` says whether
+/// [[Regex.track]] will be asked about it.
+pub fn Regex.search(mut r: Regex, d: [u8], lo: u64, hi: u64, from: u64, tags: bool, mut m: Span) -> bool needs { bsed.locale.C } requires lo <= from && from <= hi && hi <= d.len() {
     r.has_found = false
     if r.literal.is_some() && !r.has_back {
-        let c = bsed.hunt.FRESH
-        let p = r.literal.next(d, from, hi, mut c)
+        let p = r.literal.first(d, from, hi)
         if p == hi { return false }
         m = Span { from: p, to: p + r.literal.text.len() }
         return true
     }
-    if r.need.is_some() {
-        let c = bsed.hunt.FRESH
-        if r.need.next(d, from, hi, mut c) == hi { return false }
-    }
-    r.search_near(d, lo, hi, from, mut m)
+    if r.need.is_some() && r.need.first(d, from, hi) == hi { return false }
+    r.search_near(d, lo, hi, from, tags, mut m)
 }
 
 /// The same, once it's known that the text has what every match needs.
-priv fn Regex.search_near(mut r: Regex, d: [u8], lo: u64, hi: u64, from: u64, mut m: Span) -> bool needs { bsed.locale.C } {
+priv fn Regex.search_near(mut r: Regex, d: [u8], lo: u64, hi: u64, from: u64, tags: bool, mut m: Span) -> bool needs { bsed.locale.C } {
     if r.has_back || (r.wordy && r.l.encoding == .Utf8 && std.bytes.find_non_ascii(d, lo, hi) < hi) {
         return r.search_slowly(d, lo, hi, from, mut m)
     }
     if !r.text.ready { r.text.prepare(r.n, r.l, r.wordy, false, false, 256) }
     if r.at_start && !r.n.multiline {
         if from > lo { return false }
+        if tags && r.find_tagged(d, from, hi, .Edge, mut m) { return true }
         let end = r.text.longest(r.n, d, from, hi, .Edge)
         m = Span { from, to: end }
         return end != bsed.auto.NOWHERE
@@ -248,12 +245,17 @@ priv fn Regex.search_near(mut r: Regex, d: [u8], lo: u64, hi: u64, from: u64, mu
     if r.marked.from != lo || r.marked.to != hi {
         // Trying from likely places is fast, unless it keeps failing late.
         let budget = 2 * (hi - from) + 64
+        let tried = false
         let c = bsed.hunt.FRESH
         let at = from
         loop {
-            if r.sieve.is_some() { at = r.sieve.next(d, at, hi, mut c) }
+            if r.sieve.is_some() && !(at < hi && r.sieve.passes(d, at)) { at = r.sieve.next(d, at, hi, mut c) }
             if at >= hi && !r.empty { return false }
-            let end = r.text.longest(r.n, d, at, hi, if at == lo { .Edge } else { r.n.outside(r.text.side_of(d[at - 1])) })
+            let before: bsed.nfa.Side = if at == lo { .Edge } else { r.n.outside(r.text.side_of(d[at - 1])) }
+            // Most often the first place is right.
+            if tags && !tried && r.find_tagged(d, at, hi, before, mut m) { return true }
+            tried = true
+            let end = r.text.longest(r.n, d, at, hi, before)
             if end != bsed.auto.NOWHERE {
                 m = Span { from: at, to: end }
                 return true
@@ -274,6 +276,17 @@ priv fn Regex.search_near(mut r: Regex, d: [u8], lo: u64, hi: u64, from: u64, mu
     let end = r.text.longest(r.n, d, at, hi, if at == lo { .Edge } else { r.n.outside(r.text.side_of(d[at - 1])) })
     m = Span { from: at, to: end }
     end != bsed.auto.NOWHERE
+}
+
+/// Finds a match that starts at `at` along with its groups. If there is none, there might still be one.
+priv fn Regex.find_tagged(mut r: Regex, d: [u8], at: u64, hi: u64, before: bsed.nfa.Side, mut m: Span) -> bool needs { bsed.locale.C } {
+    if !r.tagged_text.ready { r.tagged_text.prepare(r.n, r.l, r.wordy, 256) }
+    if !r.tagged_text.fits { return false }
+    let end = r.tagged_text.longest(r.n, d, at, hi, before, mut r.found)
+    if end >= bsed.auto.UNSURE { return false }
+    m = Span { from: at, to: end }
+    r.has_found = true
+    true
 }
 
 /// The first position from `from` to `to` that has a mark.
@@ -390,7 +403,7 @@ priv fn Regex.next_line(mut r: Regex, d: [u8], from: u64, to: u64, mut c: bsed.h
         }
         let lo = if p > 0 && d[p - 1] == r.delim { p } else { line_start(d, p, r.delim) }
         let hi = std.bytes.find_byte(d, p, to, r.delim)
-        if r.search_near(d, lo, hi, std.num.max(lo, at), mut m) { return true }
+        if r.search_near(d, lo, hi, std.num.max(lo, at), false, mut m) { return true }
         at = hi + 1
     }
     false
@@ -449,7 +462,7 @@ priv fn Regex.next_sieved(mut r: Regex, d: [u8], from: u64, to: u64, mut c: bsed
             return r.next_line(d, at, to, mut c, mut m)
         }
         let hi = std.bytes.find_byte(d, p, to, r.delim)
-        if r.search_near(d, line_start(d, p, r.delim), hi, p, mut m) { return true }
+        if r.search_near(d, line_start(d, p, r.delim), hi, p, false, mut m) { return true }
         at = hi + 1
         if at >= to { return false }
     }
