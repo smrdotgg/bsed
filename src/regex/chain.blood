@@ -1,0 +1,243 @@
+/// Patterns that can only be read in one way.
+///
+/// In `\([a-z]*\)=[0-9]*;`, every part goes on for as long as it can, because what comes after can't
+/// start with the same bytes. So there's nothing to try out: the end of each part follows from where it
+/// starts, and with that the match and its groups. Many patterns are like this.
+namespace bsed.chain
+
+/// How many bytes are looked at together.
+const STRIDE: u64 = 32
+/// The most parts a pattern can have here.
+const MOST: u64 = 24
+
+@derive(Copy, Eq)
+priv enum Kind {
+    /// One byte of a set.
+    One
+    /// As many as there are, from `least` to `most`.
+    Many
+    /// A condition about words.
+    Edge
+}
+
+priv struct Part {
+    kind: Kind
+    set: [u64; 4]
+    lo: simd<u8, 32>
+    hi: simd<u8, 32>
+    /// The tables say exactly what is in the set.
+    is_exact: bool
+    least: u64
+    most: u64
+    condition: u32
+    /// It has characters of several bytes. The set has all bytes of those then, right or wrong.
+    wide: bool
+}
+
+pub struct Chain {
+    parts: Vec<Part>
+    /// Before which part each group starts and ends.
+    edges: Vec<u64>
+    /// So many parts tell whether there is a match.
+    enough: u64
+    /// It has to end where the line does.
+    ends: bool
+    /// Some part is `wide`, so this is only right for text in ASCII.
+    is_narrow: bool
+    /// Bytes that are part of words. In UTF-8, some can't tell.
+    word: [u64; 4]
+    is_utf8: bool
+    delim: u8
+    /// It's for a text of its own, which can have any number of ends of lines in it.
+    is_whole: bool
+}
+
+pub fn Chain.none() -> Chain { Chain { parts: [], edges: [], enough: 0, ends: false, is_narrow: false, word: [0; 4], is_utf8: false, delim: 0, is_whole: false } }
+
+@inline(always)
+pub fn Chain.is_some(c: Chain) -> bool { !c.parts.is_empty() }
+
+priv struct Builder {
+    c: Chain
+    fits: bool
+    /// More of the same can be added to the last part.
+    open: bool
+}
+
+/// The chain that a pattern is, for finding matches within lines that end with `delim`, or in a `whole`
+/// text. None if it's something else.
+pub fn Chain.new(p: bsed.syntax.Pattern, delim: u8, whole: bool, word: [u64; 4], is_utf8: bool) -> Chain {
+    let b = Builder { c: Chain { parts: [], edges: Vec.filled(2 * p.groups.to_u64(), std.u64.MAX), enough: 0, ends: false, is_narrow: false, word, is_utf8, delim, is_whole: whole }, fits: !p.has_back && !p.has_stray, open: false }
+    b.visit(p, p.root)
+    if !b.fits || !b.c.is_forced() { return Chain.none() }
+    for e in b.c.edges { if e == std.u64.MAX { return Chain.none() } }
+    b.c.enough = b.c.parts.len()
+    while !b.c.ends && b.c.enough > 1 && b.c.parts[b.c.enough - 1].kind == .Many && b.c.parts[b.c.enough - 1].least == 0 { b.c.enough -= 1 }
+    b.c
+}
+
+priv fn Builder.visit(mut b: Builder, p: bsed.syntax.Pattern, x: u32) {
+    if !b.fits { return }
+    let n = p.nodes[x.to_u64()]
+    match n.kind {
+        .Empty => {}
+        .Byte | .Set => if bsed.facts.chars_of(p, x) is .Some(c) { b.add(c, 1, 1) }
+        .Cat => for k in n.kids { b.visit(p, k) }
+        .Group => {
+            let g = 2 * (n.a.to_u64() - 1)
+            b.c.edges[g] = b.c.parts.len()
+            b.open = false
+            b.visit(p, n.kids[0])
+            b.c.edges[g + 1] = b.c.parts.len()
+            b.open = false
+        }
+        .Repeat => {
+            if bsed.facts.chars_of(p, n.kids[0]) is .Some(c) { b.add(c, n.a.to_u64(), if n.b == bsed.syntax.FOREVER { std.u64.MAX } else { n.b.to_u64() }) } else if n.a == n.b && n.a > 0 { for _ in 0..n.a { b.visit(p, n.kids[0]) } } else { b.fits = false }
+        }
+        .Assert => match bsed.syntax.condition_of(n.a) {
+            // Whoever asks has to know about the start.
+            .LineStart | .TextStart => if !b.c.parts.is_empty() { b.fits = false }
+            .LineEnd | .TextEnd => b.c.ends = true
+            .NotWordEdge => b.fits = false
+            _ => {
+                b.push(Part { kind: .Edge, set: [0; 4], lo: std.simd.u8x32.splat(0), hi: std.simd.u8x32.splat(0), is_exact: true, least: 0, most: 0, condition: n.a, wide: false })
+                b.open = false
+            }
+        }
+        _ => b.fits = false
+    }
+}
+
+priv fn Builder.push(mut b: Builder, move p: Part) {
+    if b.c.ends || b.c.parts.len() == MOST { b.fits = false } else { b.c.parts.push(p) }
+}
+
+/// Adds characters, from `least` to `most` times.
+priv fn Builder.add(mut b: Builder, c: bsed.facts.Chars, least: u64, most: u64) {
+    if most == 0 { return }
+    let set = c.bytes
+    if c.wide {
+        set[2] = std.u64.MAX
+        set[3] = std.u64.MAX
+        b.c.is_narrow = true
+    }
+    if !b.c.is_whole { set[(b.c.delim >> 6).to_u64()] &= ~(1u64 << (b.c.delim & 63)) }
+    let k = b.c.parts.len()
+    if b.open && !b.c.ends && b.c.parts[k - 1].set == set && b.c.parts[k - 1].wide == c.wide {
+        // As in `aa*`.
+        b.c.parts[k - 1].kind = .Many
+        b.c.parts[k - 1].least += least
+        b.c.parts[k - 1].most = std.u64.saturating_add(b.c.parts[k - 1].most, most)
+        return
+    }
+    let (lo, hi, kinds) = bsed.hunt.nibbles(set)
+    b.push(Part {
+        kind: if least == 1 && most == 1 { .One } else { .Many }, set,
+        lo: std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(lo)), hi: std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(hi)),
+        is_exact: kinds <= 8, least, most, condition: 0, wide: c.wide,
+    })
+    b.open = true
+}
+
+/// Before which part group `g` starts, and before which it ends. Group 0 is the whole match.
+pub fn Chain.edges_of(c: Chain, g: u64) -> (u64, u64) { if g == 0 { (0, c.parts.len()) } else { (c.edges[2 * g - 2], c.edges[2 * g - 1]) } }
+
+/// Whether two sets have something in common.
+pub fn meets(a: [u64; 4], b: [u64; 4]) -> bool { a[0] & b[0] | a[1] & b[1] | a[2] & b[2] | a[3] & b[3] != 0 }
+
+/// Whether there is only one way to read a text.
+priv fn Chain.is_forced(c: Chain) -> bool {
+    let n = c.parts.len()
+    for i in 0..n {
+        if c.parts[i].kind == .Edge {
+            // If something has to come after it, that tells where it is.
+            let is_known = false
+            for k in i + 1..n { if c.parts[k].least > 0 { is_known = true } }
+            // Or else the part before it could end early for its sake, unless it never holds within that.
+            if !is_known && i > 0 && varies(c.parts[i - 1]) && (c.parts[i - 1].least == 0 || !is_even(c.parts[i - 1].set, c.word)) { return false }
+            continue
+        }
+        if !varies(c.parts[i]) { continue }
+        for k in i + 1..n {
+            if c.parts[k].kind == .Edge { continue }
+            if meets(c.parts[i].set, c.parts[k].set) { return false }
+            if c.parts[k].least > 0 { break }
+        }
+    }
+    n > 0
+}
+
+/// Whether a set has only bytes of words, or none.
+pub fn is_even(set: [u64; 4], word: [u64; 4]) -> bool {
+    if set[2] | set[3] != 0 { return false }
+    !meets(set, word) || set[0] & ~word[0] | set[1] & ~word[1] == 0
+}
+
+/// How far the bytes from `from` on are in the set, up to `to`.
+@inline(always) @overflow(wrap)
+priv fn Part.run(p: Part, d: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while p.is_exact && i + STRIDE <= d.len() {
+        let out = ~bsed.hunt.members(p.lo, p.hi, std.simd.u8x32.load_slice(d, i))
+        if out != 0 { return std.num.min(i + out.trailing_zeros().to_u64(), to) }
+        i += STRIDE
+        if i >= to { return to }
+    }
+    while i < to && bsed.hunt.holds(p.set, d[i]) { i += 1 }
+    i
+}
+
+/// Where the match ends that starts at `from`, or [[bsed.auto.NOWHERE]], or [[bsed.auto.UNSURE]] if
+/// that takes someone who knows characters of several bytes. The line starts at `lo` or earlier. If
+/// it's `brief`, any other place in the match will do. With `tags`, this puts its groups in `groups`. If
+/// there's no match, `reach` is how far this looked.
+@overflow(wrap)
+pub fn Chain.follow(c: Chain, d: [u8], lo: u64, from: u64, to: u64, brief: bool, tags: bool, mut groups: Vec<u64>, mut reach: u64) -> u64 requires from <= to && to <= d.len() {
+    let at: [u64; 32] = [0; 32]
+    let n = if brief { c.enough } else { c.parts.len() }
+    let i = from
+    let k: u64 = 0
+    while k < n {
+        at[k & 31] = i
+        match c.parts[k].kind {
+            .One => {
+                if i >= to || !bsed.hunt.holds(c.parts[k].set, d[i]) { return c.fail(d, from, i, to, mut reach) }
+                i += 1
+            }
+            .Many => {
+                let end = c.parts[k].run(d, i, to)
+                if end - i > c.parts[k].most { end = i + c.parts[k].most }
+                if end - i < c.parts[k].least { return c.fail(d, from, end, to, mut reach) }
+                i = end
+            }
+            .Edge => {
+                if c.is_utf8 && (i > lo && d[i - 1] >= 0x80 || i < to && d[i] >= 0x80) { return bsed.auto.UNSURE }
+                let before = i > lo && bsed.hunt.holds(c.word, d[i - 1])
+                let after = i < to && bsed.hunt.holds(c.word, d[i])
+                let holds = match bsed.syntax.condition_of(c.parts[k].condition) {
+                    .WordStart => !before && after
+                    .WordEnd => before && !after
+                    _ => before != after
+                }
+                if !holds { return c.fail(d, from, i, to, mut reach) }
+            }
+        }
+        k += 1
+    }
+    if c.ends && i < to && (c.is_whole || d[i] != c.delim) { return c.fail(d, from, i, to, mut reach) }
+    if c.is_narrow && std.bytes.find_non_ascii(d, from, i) < i { return bsed.auto.UNSURE }
+    if tags {
+        at[n & 31] = i
+        groups[0] = from
+        groups[1] = i
+        for g in 0..c.edges.len() { groups[g + 2] = at[c.edges[g] & 31] }
+    }
+    i
+}
+
+/// What to say when byte `at` isn't what it should be.
+@inline
+priv fn Chain.fail(c: Chain, d: [u8], from: u64, at: u64, to: u64, mut reach: u64) -> u64 {
+    reach = at
+    if c.is_narrow && std.bytes.find_non_ascii(d, from, std.num.min(at + 1, to)) < std.num.min(at + 1, to) { bsed.auto.UNSURE } else { bsed.auto.NOWHERE }
+}

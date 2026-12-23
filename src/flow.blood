@@ -634,7 +634,36 @@ priv fn edit(mut r: bsed.regex.Regex, mut t: Tools, which: u64, show: Show, d: [
     }
     if r.is_fixed() && t.fillings[which].constant && t.fillings[which].len <= STEP { return edit_text(mut r, t, which, d, from, to, mut copied, mut out) }
     if (t.fillings[which].swap.is_some() || t.fillings[which].paint.is_some()) && r.bulk(every) is .Some(s) { return edit_in_bulk(mut r, mut t, which, s, d, from, to, mut copied, mut out) }
+    if every && to - from >= MANY && loom_for(r, t.fillings[which]) is .Some(l) { return edit_together(mut r, mut t, which, l, d, from, to, mut copied, mut out) }
     edit_one_by_one(mut r, mut t, which, d, from, to, mut copied, mut out)
+}
+
+/// What puts in a replacement for many matches at once, if that works.
+priv fn loom_for(r: bsed.regex.Regex, f: Filling) -> Option<bsed.chain.Loom> {
+    if f.turns { return .None }
+    let c = r.chain()?
+    let strands: Vec<bsed.chain.Strand> = []
+    for p in f.pieces {
+        let (from, to) = if p.group == NONE { (0u64, 0u64) } else { c.edges_of(p.group.to_u64()) }
+        strands.push(bsed.chain.Strand { at: p.from, len: p.len, from, to })
+    }
+    c.loom(strands)
+}
+
+/// The same with matches that come right after others found together.
+priv fn edit_together(mut r: bsed.regex.Regex, mut t: Tools, which: u64, l: bsed.chain.Loom, d: [u8], from: u64, to: u64, mut copied: u64, mut out: bsed.page.Page) -> bool needs { bsed.locale.C } {
+    let c = bsed.hunt.FRESH
+    let m = bsed.regex.Span { from, to: from }
+    let at = from
+    let any = false
+    while at < to && r.next(d, at, to, mut c, mut m) {
+        any = true
+        out.push(d, copied, m.from)
+        fill(mut r, mut t, which, d, m, to, mut out)
+        copied = m.to
+        at = l.weave(d, m.to, to, t.fillings[which].text.view_of(), mut copied, mut out)
+    }
+    any
 }
 
 /// The same for one text that is replaced by another.

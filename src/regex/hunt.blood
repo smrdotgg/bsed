@@ -503,10 +503,9 @@ pub fn Sieve.new(sets: Vec<[u64; 4]>, fixed: u64) -> Sieve {
     for i in 0..std.num.min(sets.len(), 3) {
         let k = i
         if i >= fixed {
-            if i > 0 && s.odds <= RARE { break }
             k = 0
             for j in 1..sets.len() { if chosen[k] || !chosen[j] && shares[j] < shares[k] { k = j } }
-            if i > 0 && shares[k] > 900 { break }
+            if i > 0 && s.odds * (1000 - shares[k]) <= WORTH { break }
         }
         chosen[k] = true
         s.odds = s.odds * shares[k] / 1000
@@ -533,6 +532,8 @@ priv fn Sieve.at(s: Sieve, i: u64, tight: bool) -> u64 { if tight { i } else { s
 
 /// With so few in a million bytes, it takes less time to check them than to make them fewer.
 pub const RARE: u64 = 300
+/// Another set has to do away with this many places in a billion.
+const WORTH: u64 = 1_000_000
 
 @inline(always)
 priv fn has(s: [u64; 4], b: u8) -> bool { s[(b >> 6).to_u64()] >> (b & 63) & 1 == 1 }
@@ -773,4 +774,26 @@ pub fn Sieve.next_run(s: Sieve, d: [u8], from: u64, to: u64, mut c: Cursor, mut 
     p
 }
 
+@inline(always)
 pub fn holds(set: [u64; 4], b: u8) -> bool { has(set, b) }
+
+/// The bytes of a set, to be passed over from the last to the first.
+pub struct Trail { set: [u64; 4], lo: simd<u8, 32>, hi: simd<u8, 32>, is_exact: bool }
+
+pub fn Trail.new(set: [u64; 4]) -> Trail {
+    let (lo, hi, kinds) = nibbles(set)
+    Trail { set, lo: std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(lo)), hi: std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(hi)), is_exact: kinds <= 8 }
+}
+
+/// Where the bytes start that are in the set and end at `end`, but not before `from`.
+@inline(always) @overflow(wrap)
+pub fn Trail.back(t: Trail, d: [u8], from: u64, end: u64) -> u64 {
+    let i = end
+    while t.is_exact && i >= STRIDE && i > from {
+        let out = ~members(t.lo, t.hi, std.simd.u8x32.load_slice(d, i - STRIDE))
+        if out != 0 { return std.num.max(from, i - out.leading_zeros().to_u64()) }
+        i -= STRIDE
+    }
+    while i > from && has(t.set, d[i - 1]) { i -= 1 }
+    std.num.max(from, i)
+}

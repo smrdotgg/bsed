@@ -98,6 +98,52 @@ def cases(r):
     ])
 
 
+# Sets of characters, some that they have, and how else to write them.
+SETS = {'[a-c]': 'abc', '[ab]': 'ab', 'a': 'a', 'x': 'x', ' ': ' ', ',': ',', '-': '-', '"': '"', '[0-9]': '0127', '[^ ]': 'ab,-é0"', '[^,]': 'ab -x', '[^"]': 'ab, é', '[[:alpha:]]': 'abxé', '[[:space:]]': ' \t',
+        '[^[:space:]]': 'a0,é', '.': 'a ,é', '\\.': '.', '[é,]': 'é,', 'é': 'é', '[a-c0-9_]': 'ab01_', '\\w': 'a0_é', '[,;:. ]': ',;. '}
+
+
+def chains(r):
+    """Characters of one kind after those of another, so that it's mostly clear where each kind ends."""
+    parts = []
+    for _ in range(r.choice([1, 2, 2, 3, 3, 4, 5, 6, 9])):
+        x = r.choice([k for k in SETS if not parts or k != parts[-1][0]])
+        parts.append((x, r.choice(['', '', '', '+', '+', '*', '*', '?', '{2}', '{1,3}', '{2,}', '{3}'])))
+    count = lambda q: {'': 1, '+': r.choice([1, 1, 2, 3, 7, 40]), '*': r.choice([0, 1, 2, 5, 33]), '?': r.choice([0, 1]), '{2}': 2, '{1,3}': r.choice([1, 2, 3, 4]), '{2,}': r.choice([1, 2, 5]), '{3}': 3}[q]
+
+    def sample():
+        out = ''.join(r.choice(SETS[x]) for x, q in parts for _ in range(count(q)))
+        if r.random() < .3 and out:
+            i = r.randrange(len(out))
+            out = out[:i] + r.choice(['', ' ', 'a', ',', '0']) + out[i + 1:]
+        return out
+    few = ''.join(SETS[x] for x, _ in parts) + ' '
+    often = r.choice([.05, .5, .9])
+    units = [''.join(sample() if r.random() < often else ''.join(r.choice(few) for _ in range(r.randint(0, 9))) for _ in range(r.choice([0, 1, 2, 5, 20]))) for _ in range(40)]
+    # Groups around some of the parts, but not across each other.
+    p, groups, i = '', 0, 0
+    # GNU sed gets those wrong in loops.
+    wordy = r.random() < .3
+    edge = lambda: r.choice([r'\b', r'\<', r'\>']) if wordy and r.random() < .2 else ''
+    while i < len(parts):
+        n = r.randint(1, len(parts) - i) if groups < 9 and r.random() < .4 else 0
+        body = ''.join(edge() + x + q for x, q in parts[i:i + max(n, 1)])
+        if n and r.random() < .2 and n > 1 and groups < 8:
+            k = r.randint(1, n - 1)
+            body = '(' + ''.join(x + q for x, q in parts[i:i + k]) + ')' + ''.join(x + q for x, q in parts[i + k:i + n])
+            groups += 1
+        if n:
+            groups += 1
+            body = f'({body})' + ('{2}' if not wordy and r.random() < .1 else '')
+        p += body
+        i += max(n, 1)
+    p = r.choice([''] * 6 + ['^']) + p + edge() + r.choice([''] * 9 + ['$'])
+    piece = lambda: r.choice(['&', '-', '', 'xyz', ', ', 'long ' * 7] + [f'\\{g + 1}' for g in range(groups)] * 3)
+    new = ''.join(piece() for _ in range(r.choice([0, 1, 2, 3, 5]))).replace('&', r.choice(['&', '&', '<&>', r'\U&\E']))
+    return units, r.choice([['-E', f's/{p}/{new}/g']] * 5 + [['-E', f's/{p}/{new}/'], ['-E', f's/{p}/{new}/2'], ['-nE', f's/{p}/{new}/gp'], ['-nE', f'/{p}/p'], ['-E', f'/{p}/d'], ['-E', f'/a/s/{p}/{new}/g'],
+                            ['-E', f's/{p}/{new}/Ig'], ['-E', f'$!N;s/{p}/{new}/g'], ['-zE', f's/{p}/{new}/g'], ['-E', f'/x/{{s/{p}/{new}/;t\ns/a/b/\n}}'], ['-E', f's/{p}/{new}/3g']])
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('bsed')
@@ -113,7 +159,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='bsed-loops-') as where:
         path = os.path.join(where, 'in')
         while time.monotonic() < end:
-            units, args = r.choice([finds, finds, edges, cases, joins, numbers])(r)
+            units, args = r.choice([finds, finds, edges, cases, joins, numbers, chains, chains, chains])(r)
             size = r.choice(SIZES)
             text = text_in(r, units, size)
             with open(path, 'w', newline='', encoding='utf-8') as f:
@@ -121,7 +167,8 @@ def main():
             # bsed looks right at files that nobody has touched for a while, and reads others.
             when = r.choice([1e9, time.time()])
             os.utime(path, (when, when))
-            env = {'PATH': os.environ['PATH'], 'LC_ALL': r.choice(['C', UTF8]), 'BLOOD_THREADS': r.choice(['1', '4'])}
+            # In the C locale, GNU sed's \\U makes 0xFF of all that isn't ASCII.
+            env = {'PATH': os.environ['PATH'], 'LC_ALL': UTF8 if '\\U' in ' '.join(args) else r.choice(['C', UTF8]), 'BLOOD_THREADS': r.choice(['1', '4'])}
             seen = []
             for sed in seds:
                 done = subprocess.run(['sed'] + args + ['in'], executable=sed, cwd=where, env=env, capture_output=True)

@@ -18,6 +18,8 @@ pub struct Facts {
     /// Characters it can go on taking at the start, as in `[a-z]*x`. So if there is no match
     /// somewhere, there is none after more of those either.
     pub leader: Option<Chars>
+    /// What comes after such characters, if it can't be more of them.
+    pub seam: Option<Seam>
     /// That is all there is, at least once if `many`, or just once.
     pub is_run: bool
     pub many: bool
@@ -50,9 +52,20 @@ pub struct Twins {
 @derive(Copy)
 pub struct Chars { pub bytes: [u64; 4], pub wide: bool }
 
+/// A match starts with characters `of` some set, at most `most`, and what comes after them can't start
+/// with another. So where they end tells where they start.
+pub struct Seam {
+    pub of: Chars
+    pub most: u64
+    /// The bytes that have to be there: the last of those characters, unless there may be none, and what
+    /// comes after.
+    pub sets: Vec<[u64; 4]>
+    pub bare: bool
+}
+
 /// `starts` and `ends` say whether `^` and `$` mean the ends of a line.
 pub fn gather(p: bsed.syntax.Pattern, n: bsed.nfa.Nfa) -> Facts {
-    let f = Facts { literal: .None, need: .None, empty: false, at_start: false, at_end: false, first: [], last: .None, leader: .None, is_run: false, many: false, spot: .None, left: .Any, right: .Any, twins: .None, ties: [], is_narrow: false }
+    let f = Facts { literal: .None, need: .None, empty: false, at_start: false, at_end: false, first: [], last: .None, leader: .None, seam: .None, is_run: false, many: false, spot: .None, left: .Any, right: .Any, twins: .None, ties: [], is_narrow: false }
     f.empty = passes(n)
     f.at_start = !leads(n, n.start)
     f.at_end = !comes(n)
@@ -69,7 +82,10 @@ pub fn gather(p: bsed.syntax.Pattern, n: bsed.nfa.Nfa) -> Facts {
         f.is_run = f.leader.is_some() && (n.kind == .Repeat && n.a == 1 || n.kind == .Cat && n.kids.len() == 2 && chars_of(p, n.kids[0]).is_some() && p.nodes[n.kids[1].to_u64()].a == 0)
         f.many = f.is_run
     }
-    if f.is_run { f.spot = f.leader } else { f.find_spot(p, x) }
+    if f.is_run { f.spot = f.leader } else {
+        f.find_spot(p, x)
+        f.seam = seam_of(p, n, x)
+    }
     f.twins = twins_of(p)
     f.tie(p)
     if !p.has_stray {
@@ -256,7 +272,7 @@ pub fn is_grouped(p: bsed.syntax.Pattern) -> bool {
 }
 
 /// What node `x` takes, if that is always one character.
-priv fn chars_of(p: bsed.syntax.Pattern, x: u32) -> Option<Chars> {
+pub fn chars_of(p: bsed.syntax.Pattern, x: u32) -> Option<Chars> {
     let n = p.nodes[x.to_u64()]
     match n.kind {
         .Byte => {
@@ -287,6 +303,92 @@ priv fn leader_of(p: bsed.syntax.Pattern, x: u32) -> Option<Chars> {
         .Repeat => if n.b == bsed.syntax.FOREVER { chars_of(p, n.kids[0]) } else { .None }
         _ => .None
     }
+}
+
+/// The characters that node `x` starts with if their number varies, and the least and the most of them.
+priv fn lead_of(p: bsed.syntax.Pattern, x: u32) -> Option<(Chars, u64, u64)> {
+    let n = p.nodes[x.to_u64()]
+    match n.kind {
+        .Group => lead_of(p, n.kids[0])
+        .Repeat => if n.a < n.b { .Some((chars_of(p, n.kids[0])?, n.a.to_u64(), if n.b == bsed.syntax.FOREVER { std.u64.MAX } else { n.b.to_u64() })) } else { .None }
+        .Cat => {
+            if leader_of(p, x) is .Some(c) {
+                let first = p.nodes[n.kids[0].to_u64()]
+                if first.kind == .Byte || first.kind == .Set { return .Some((c, 1, std.u64.MAX)) }
+            }
+            if n.kids.is_empty() { return .None }
+            if p.nodes[n.kids[0].to_u64()].kind != .Assert { return lead_of(p, n.kids[0]) }
+            // With the edge of a word in front, nothing else than the first of these can come first if
+            // they are all parts of words, or none is.
+            match bsed.syntax.condition_of(p.nodes[n.kids[0].to_u64()].a) {
+                .WordStart | .WordEnd | .WordEdge => {}
+                _ => return .None
+            }
+            if n.kids.len() < 2 { return .None }
+            let (c, least, most) = lead_of(p, n.kids[1])?
+            // Letters, digits and `_`.
+            if c.wide || !bsed.chain.is_even(c.bytes, [0x03FF << 48, 0x07FFFFFE87FFFFFE, 0, 0]) { return .None }
+            .Some((c, least, most))
+        }
+        _ => .None
+    }
+}
+
+priv fn seam_of(p: bsed.syntax.Pattern, n: bsed.nfa.Nfa, x: u32) -> Option<Seam> {
+    let (of, least, most) = lead_of(p, x)?
+    // The most is a number of characters, not of bytes.
+    if of.wide && most < std.u64.MAX { return .None }
+    let all = of.bytes
+    if of.wide {
+        all[2] = std.u64.MAX
+        all[3] = std.u64.MAX
+    }
+    // States that take something else after some of these characters.
+    let others: Vec<u32> = []
+    let taken: Vec<bool> = Vec.filled(n.states.len(), false)
+    let bare = false
+    let rounds: u64 = 0
+    if most > 64 && most < std.u64.MAX { return .None }
+    let at: Vec<u32> = [n.start]
+    let seen: Vec<bool> = Vec.filled(n.states.len(), false)
+    while !at.is_empty() {
+        // What is known to be there again is only worth another look if the number matters.
+        if most < std.u64.MAX { seen = Vec.filled(n.states.len(), false) }
+        let next: Vec<u32> = []
+        while at.try_pop() is .Some(k) {
+            if seen[k.to_u64()] { continue }
+            seen[k.to_u64()] = true
+            let s = n.states[k.to_u64()]
+            match s.op {
+                .Split => {
+                    at.push(s.next)
+                    at.push(s.alt)
+                }
+                .Open | .Close | .CloseMaybe | .Assert | .Exit => at.push(s.next)
+                .Match | .Back => return .None
+                _ => {
+                    let set: [u64; 4] = [0; 4]
+                    let wide = bytes_of(n, s, mut set)
+                    let same = if s.op == .Byte { !of.wide && set == of.bytes } else { wide == of.wide && n.sets[s.arg.to_u64()].bytes == of.bytes }
+                    if same { next.push(s.next) } else {
+                        if bsed.chain.meets(set, all) { return .None }
+                        if !taken[k.to_u64()] { others.push(k) }
+                        taken[k.to_u64()] = true
+                        if rounds == 0 { bare = true }
+                    }
+                }
+            }
+        }
+        if !next.is_empty() { rounds += 1 }
+        if most < std.u64.MAX && rounds > most { return .None }
+        at = next
+    }
+    if most < std.u64.MAX && (rounds != most || bare != (least == 0)) { return .None }
+    let after = firsts_from(n, others)
+    if after.is_empty() { return .None }
+    let sets: Vec<[u64; 4]> = if bare { [] } else { [all] }
+    for x in after { sets.push(x) }
+    .Some(Seam { of, most, sets, bare })
 }
 
 /// Looks for texts that have to be there.
@@ -446,9 +548,11 @@ priv fn bytes_of(n: bsed.nfa.Nfa, s: bsed.nfa.State, mut out: [u64; 4]) -> bool 
 /// How far into a match `firsts` looks.
 const FAR: u64 = 12
 
-priv fn firsts(n: bsed.nfa.Nfa) -> Vec<[u64; 4]> {
+priv fn firsts(n: bsed.nfa.Nfa) -> Vec<[u64; 4]> { firsts_from(n, [n.start]) }
+
+/// The same for what comes after getting to one of some states.
+priv fn firsts_from(n: bsed.nfa.Nfa, move at: Vec<u32>) -> Vec<[u64; 4]> {
     let out: Vec<[u64; 4]> = []
-    let at: Vec<u32> = [n.start]
     for i in 0..FAR {
         let seen: Vec<bool> = Vec.filled(n.states.len(), false)
         let next: Vec<u32> = []

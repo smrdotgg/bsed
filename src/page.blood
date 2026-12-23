@@ -43,11 +43,21 @@ pub fn Page.reserve(mut p: Page, n: u64) { if p.len + n + bsed.input.PAD > p.d.l
 pub fn Page.push(mut p: Page, d: [u8], from: u64, to: u64) requires from <= to && to <= d.len() {
     let n = to - from
     p.reserve(n)
-    if n <= 8 && from + 8 <= d.len() { p.d.put_u64_le(p.len, std.bytes.load_u64_le(d, from)) } else if n <= STEP && from + STEP <= d.len() {
+    if n <= STEP && from + STEP <= d.len() {
         let v = std.simd.u8x32.load_slice(d, from)
         let o = p.d.slice_mut(p.len, p.len + STEP)
         std.simd.u8x32.store_slice(v, mut o, 0)
-    } else if n <= 4 * STEP && from + n + STEP <= d.len() { put_blocks(d[from..from + n + STEP], mut p.d.slice_mut(p.len, p.len + n + STEP)) } else { p.d.copy_from_slice(p.len, d, from, n) }
+    } else if n <= 8 && from + 8 <= d.len() { p.d.put_u64_le(p.len, std.bytes.load_u64_le(d, from)) } else if n <= 4 * STEP && from + n + STEP <= d.len() { put_blocks(d[from..from + n + STEP], mut p.d.slice_mut(p.len, p.len + n + STEP)) } else { p.d.copy_from_slice(p.len, d, from, n) }
+    p.len += n
+}
+
+/// Adds the `n` bytes from `from` on, at most [[STEP]]. There has to be room for that many, whatever `n`
+/// is, and `d` has to go on for as long.
+@inline(always) @overflow(wrap)
+pub fn Page.lay(mut p: Page, d: [u8], from: u64, n: u64) {
+    let v = std.simd.u8x32.load_slice(d, from)
+    let o = p.d.slice_mut(p.len, p.len + STEP)
+    std.simd.u8x32.store_slice(v, mut o, 0)
     p.len += n
 }
 

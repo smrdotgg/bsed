@@ -1,0 +1,229 @@
+/// Replacing matches of a [[Chain]] where there are many: it takes 64 bytes, looks up which of them are
+/// in each set the pattern has, and works out all matches in there from those bits alone.
+namespace bsed.chain
+
+/// How many bytes are looked at together here.
+const SPAN: u64 = 64
+/// The most sets, parts and pieces for this.
+const SETS: u64 = 4
+const PARTS: u64 = 8
+/// The longest text that a replacement can have in one place, and all of it.
+const SHORT: u64 = 32
+const TOTAL: u64 = 64
+/// More than one round can put out.
+const ROOM: u64 = SPAN * TOTAL + (PARTS + 4) * SPAN + 4 * SHORT
+
+/// A piece of a replacement: `len` bytes of its text from `at` on, then what there is from the start of
+/// part `from` of the match to the start of part `to`.
+@derive(Copy)
+pub struct Strand { pub at: u64, pub len: u64, pub from: u64, pub to: u64 }
+
+/// What a part has to be, with the number of its set.
+@derive(Copy)
+priv struct Stitch { set: u64, least: u64, most: u64 }
+
+pub struct Loom {
+    lo: [simd<u8, 32>; 4]
+    hi: [simd<u8, 32>; 4]
+    sets: u64
+    stitches: [Stitch; 8]
+    parts: u64
+    /// The number of the first one varies. If it can be nothing, it's `bare`.
+    leads: bool
+    bare: bool
+    /// Sets of bytes that have to be there from the last byte of the first part on, or from the start of
+    /// the match, and how far from there. `ahead` is the largest of that.
+    marks: [u64; 3]
+    off: [u64; 3]
+    count: u64
+    ahead: u64
+    is_narrow: bool
+    pub strands: Vec<Strand>
+}
+
+/// Gets ready to replace matches by `strands`. None if this doesn't work for the pattern.
+pub fn Chain.loom(c: Chain, strands: Vec<Strand>) -> Option<Loom> {
+    let n = c.parts.len()
+    if n == 0 || n > PARTS || c.ends || strands.len() > PARTS { return .None }
+    let total: u64 = 0
+    for s in strands {
+        if s.len > SHORT { return .None }
+        total += s.len
+    }
+    if total > TOTAL { return .None }
+    let zero = std.simd.u8x32.splat(0)
+    let l = Loom { lo: [zero; 4], hi: [zero; 4], sets: 0, stitches: [Stitch { set: 0, least: 0, most: 0 }; 8], parts: n, leads: false, bare: false, marks: [0; 3], off: [0; 3], count: 0, ahead: 0, is_narrow: c.is_narrow, strands: strands.clone() }
+    let known: Vec<[u64; 4]> = []
+    for i in 0..n {
+        if c.parts[i].kind == .Edge || !c.parts[i].is_exact { return .None }
+        let k: u64 = 0
+        while k < known.len() && known[k] != c.parts[i].set { k += 1 }
+        if k == SETS { return .None }
+        if k == known.len() {
+            known.push(c.parts[i].set)
+            l.lo[k] = c.parts[i].lo
+            l.hi[k] = c.parts[i].hi
+        }
+        l.stitches[i] = Stitch { set: k, least: c.parts[i].least, most: c.parts[i].most }
+    }
+    l.sets = known.len()
+    l.leads = varies(c.parts[0])
+    l.bare = c.parts[0].least == 0
+    // What has to be there, as far as that's certain.
+    let i: u64 = 0
+    let off: u64 = 0
+    if l.leads {
+        if !l.bare {
+            l.mark(l.stitches[0].set, 0)
+            off = 1
+        }
+        i = 1
+    }
+    while i < n && l.count < 3 && c.parts[i].least > 0 && off < SPAN / 4 {
+        l.mark(l.stitches[i].set, off)
+        if varies(c.parts[i]) { break }
+        off += c.parts[i].least
+        i += 1
+    }
+    if l.count == 0 || l.leads && !l.bare && l.count == 1 { return .None }
+    .Some(l)
+}
+
+/// Whether there can be more or fewer of a part.
+priv fn varies(p: Part) -> bool { p.least < p.most }
+
+priv fn Loom.mark(mut l: Loom, set: u64, off: u64) {
+    l.marks[l.count] = set
+    l.off[l.count] = off
+    l.ahead = off
+    l.count += 1
+}
+
+/// How many bits are set right below bit `at`.
+@inline(always) @overflow(wrap)
+priv fn below(x: u64, at: u64) -> u64 { if at == 0 { 0 } else { (~(x << (SPAN - at))).leading_zeros() } }
+
+/// How many bits are set from bit `at` on, which is less than [[SPAN]].
+@inline(always) @overflow(wrap)
+priv fn above(x: u64, at: u64) -> u64 { (~(x >> at)).trailing_zeros() }
+
+/// Replaces matches in `d[from..to]` up to a place where it doesn't get further, or there aren't many,
+/// and returns that. Nothing before `from` counts, and that is in `out` already. In the end, all up to
+/// `copied` is. `text` is that of the strands, with [[SHORT]] more bytes.
+pub fn Loom.weave(l: Loom, d: [u8], from: u64, to: u64, text: [u8], mut copied: u64, mut out: bsed.page.Page) -> u64 requires from <= to && to <= d.len() {
+    if !l.leads { l.weave_as(false, false, l.parts, d, from, to, text, mut copied, mut out) } else if l.bare { l.weave_as(true, true, l.parts, d, from, to, text, mut copied, mut out) } else if l.parts == 2 { l.weave_as(true, false, 2, d, from, to, text, mut copied, mut out) } else if l.parts == 3 { l.weave_as(true, false, 3, d, from, to, text, mut copied, mut out) } else { l.weave_as(true, false, l.parts, d, from, to, text, mut copied, mut out) }
+}
+
+/// Copies [[SHORT]] bytes of which not all may count.
+@inline(always) @overflow(wrap)
+priv fn lay(d: [u8], from: u64, mut o: [u8], at: u64) { std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(d, from), mut o, at) }
+
+/// The same with what the compiler should know.
+@inline(always) @overflow(wrap)
+priv fn Loom.weave_as(l: Loom, leads: bool, bare: bool, parts: u64, d: [u8], from: u64, to: u64, text: [u8], mut copied: u64, mut out: bsed.page.Page) -> u64 {
+    let strands = l.strands.view_of()
+    let sets = l.sets
+    let done = from
+    let w = from
+    let at: [u64; 16] = [0; 16]
+    while w + SPAN <= to && w + 2 * SPAN <= d.len() {
+        let own = d[w..w + 2 * SPAN]
+        let x = std.simd.u8x32.load_slice(own, 0)
+        let y = std.simd.u8x32.load_slice(own, SHORT)
+        // Characters of several bytes are for others.
+        if l.is_narrow && !((x | y) & std.simd.u8x32.splat(0x80) == std.simd.u8x32.splat(0)).all() { break }
+        let bits: [u64; 4] = [0; 4]
+        let j: u64 = 0
+        while j < sets {
+            bits[j & 3] = bsed.hunt.members(l.lo[j & 3], l.hi[j & 3], x).to_u64() | bsed.hunt.members(l.lo[j & 3], l.hi[j & 3], y).to_u64() << 32
+            j += 1
+        }
+        let first = bits[l.stitches[0].set & 3]
+        let marks = bits[l.marks[0] & 3]
+        if l.count > 1 { marks &= bits[l.marks[1] & 3] >> l.off[1] }
+        if l.count > 2 { marks &= bits[l.marks[2] & 3] >> l.off[2] }
+        // All before this is decided.
+        let i: u64 = 0
+        let any = false
+        let next = SPAN
+        out.reserve(ROOM)
+        let base = out.len
+        let o = out.d.slice_mut(base, base + ROOM)
+        let r: u64 = 0
+        while marks != 0 {
+            let p = marks.trailing_zeros()
+            marks &= marks - 1
+            let q = p
+            let k: u64 = 0
+            if leads {
+                if !bare { q += 1 }
+                let n = std.num.min(std.num.min(below(first, q), q - i), l.stitches[0].most)
+                if n < l.stitches[0].least { continue }
+                at[0] = q - n
+                k = 1
+            }
+            let state: u64 = 0
+            while k < parts {
+                at[k & 15] = q
+                if q >= SPAN {
+                    state = 2
+                    break
+                }
+                let n = std.num.min(above(bits[l.stitches[k & 7].set & 3], q), l.stitches[k & 7].most)
+                q += n
+                if q >= SPAN && n < l.stitches[k & 7].most {
+                    state = 2
+                    break
+                }
+                if n < l.stitches[k & 7].least {
+                    state = 1
+                    break
+                }
+                k += 1
+            }
+            if state == 1 { continue }
+            if state == 2 {
+                // It goes on after these.
+                next = at[0]
+                break
+            }
+            at[parts & 15] = q
+            let gap = w + at[0] - done
+            lay(d, done, mut o, r)
+            // The round before had a match, or else this is the first. So this is never far.
+            let c = SHORT
+            while c < gap {
+                lay(d, done + c, mut o, r + c)
+                c += SHORT
+            }
+            r += gap
+            for t in strands {
+                if t.len > 0 {
+                    lay(text, t.at, mut o, r)
+                    r += t.len
+                }
+                let a = at[t.from & 15]
+                let n = at[t.to & 15] - a
+                lay(own, a & 63, mut o, r)
+                if n > SHORT { lay(own, (a & 63) + SHORT, mut o, r + SHORT) }
+                r += n
+            }
+            done = w + q
+            i = q
+            any = true
+            if q >= SPAN { break }
+            marks &= std.u64.MAX << q
+        }
+        out.len = base + r
+        if next == SPAN {
+            // What is too close to the end to tell is for the next round, and all that leads there.
+            next = SPAN - l.ahead
+            if leads { next -= std.num.min(below(first, next), next) }
+            next = std.num.max(next, i)
+        }
+        w += next
+        if next == 0 || !any { break }
+    }
+    copied = done
+    w
+}
