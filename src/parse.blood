@@ -572,6 +572,7 @@ priv fn Reader.edit(mut r: Reader) -> u64 needs { bsed.locale.C } fails { bsed.f
     let .Some(raw) = r.until(delim, true) else { return fail r.bad(why) }
     let .Some(new) = r.until(delim, false) else { return fail r.bad(why) }
     let e = bsed.script.Edit { regex: 0, parts: [], every: false, number: 0, print: .No, run: false, output: .None, groups: 0 }
+    r.replacement(new.view_of(), delim, mut e)?
     let fold = false
     let multiline = false
     loop {
@@ -605,7 +606,6 @@ priv fn Reader.edit(mut r: Reader) -> u64 needs { bsed.locale.C } fails { bsed.f
         } else { return fail r.bad("unknown option to `s'") }
     }
     if e.number == 0 { e.number = 1 }
-    r.replacement(new.view_of(), delim, mut e)?
     e.regex = r.pattern(raw, fold, multiline, false)?
     if e.regex != bsed.script.AGAIN && !r.o.posix {
         let has = r.s.regexes[e.regex.to_u64()].groups

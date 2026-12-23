@@ -95,6 +95,7 @@ pub fn Needle.next(n: Needle, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64
     if from - base < STRIDE { mask = c.mask & (std.u32.MAX << (from - base).to_u32()) } else { base = from - STRIDE }
     let a = std.simd.u8x32.splat(n.text[n.k1])
     let b = std.simd.u8x32.splat(n.text[n.k2])
+    let zero = std.simd.u8x32.splat(0)
     let k1 = n.k1
     let k2 = n.k2
     loop {
@@ -111,13 +112,14 @@ pub fn Needle.next(n: Needle, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64
         base += STRIDE
         // Most blocks have nothing.
         while base + 2 * STRIDE + m <= d.len() && base <= last {
-            let x = (std.simd.u8x32.load_slice(d, base + k1) == a) & (std.simd.u8x32.load_slice(d, base + k2) == b)
-            let y = (std.simd.u8x32.load_slice(d, base + STRIDE + k1) == a) & (std.simd.u8x32.load_slice(d, base + STRIDE + k2) == b)
-            if (x | y).any() {
-                mask = x.bitmask()
+            // These are 0 where both bytes are right.
+            let x = (std.simd.u8x32.load_slice(d, base + k1) ^ a) | (std.simd.u8x32.load_slice(d, base + k2) ^ b)
+            let y = (std.simd.u8x32.load_slice(d, base + STRIDE + k1) ^ a) | (std.simd.u8x32.load_slice(d, base + STRIDE + k2) ^ b)
+            if (std.simd.u8x32.min(x, y) == zero).any() {
+                mask = (x == zero).bitmask()
                 if mask == 0 {
                     base += STRIDE
-                    mask = y.bitmask()
+                    mask = (y == zero).bitmask()
                 }
                 break
             }
@@ -211,33 +213,52 @@ priv fn nibbles(set: [u64; 4]) -> ([u8; 16], [u8; 16]) {
 
 /// Whether bytes pass at `at`.
 @inline(always)
-pub fn Sieve.passes(s: Sieve, d: [u8], at: u64) -> bool {
-    if at + s.count > d.len() { return false }
-    has(s.sets[0], d[at]) && (s.count < 2 || has(s.sets[1], d[at + 1])) && (s.count < 3 || has(s.sets[2], d[at + 2]))
+pub fn Sieve.passes(s: Sieve, d: [u8], at: u64) -> bool { s.lets(s.count, d, at) }
+
+/// The same. As in what follows, `count` is that of the sieve, for the compiler to know.
+@inline(always)
+priv fn Sieve.lets(s: Sieve, count: u64, d: [u8], at: u64) -> bool {
+    if at + count > d.len() { return false }
+    has(s.sets[0], d[at]) && (count < 2 || has(s.sets[1], d[at + 1])) && (count < 3 || has(s.sets[2], d[at + 2]))
 }
 
+/// What a set has to say about bytes: 0 if they aren't in it.
 @inline(always)
-priv fn misses(lo: simd<u8, 32>, hi: simd<u8, 32>, v: simd<u8, 32>) -> simd<bool, 32> {
-    let low = std.simd.u8x32.swizzle(lo, v & std.simd.u8x32.splat(15))
-    let high = std.simd.u8x32.swizzle(hi, v >> std.simd.u8x32.splat(4))
-    (low & high) == std.simd.u8x32.splat(0)
+priv fn sift(lo: simd<u8, 32>, hi: simd<u8, 32>, v: simd<u8, 32>) -> simd<u8, 32> {
+    std.simd.u8x32.swizzle(lo, v & std.simd.u8x32.splat(15)) & std.simd.u8x32.swizzle(hi, v >> std.simd.u8x32.splat(4))
+}
+
+/// 0 where bytes don't pass, for [[STRIDE]] places.
+///
+/// Other code keeps this and not a `simd<bool, 32>` where it branches. An ARM has no registers for
+/// those, so they would go through 32 ordinary ones.
+@inline(always) @overflow(wrap)
+priv fn Sieve.block(s: Sieve, count: u64, d: [u8], at: u64) -> simd<u8, 32> {
+    let v = sift(s.lo[0], s.hi[0], std.simd.u8x32.load_slice(d, at))
+    if count > 1 { v = std.simd.u8x32.min(v, sift(s.lo[1], s.hi[1], std.simd.u8x32.load_slice(d, at + 1))) }
+    if count > 2 { v = std.simd.u8x32.min(v, sift(s.lo[2], s.hi[2], std.simd.u8x32.load_slice(d, at + 2))) }
+    v
+}
+
+/// One bit per byte: whether it isn't 0.
+@inline(always)
+priv fn bits_of(v: simd<u8, 32>) -> u32 { ~(v == std.simd.u8x32.splat(0)).bitmask() }
+
+/// Which bytes of `d[at..at + STRIDE]` pass, if there is just one set.
+@inline(always)
+pub fn Sieve.block_of_one(s: Sieve, d: [u8], at: u64) -> u32 { bits_of(s.block(1, d, at)) }
+
+/// The next place in `d[from..to]` where bytes pass, or `to`.
+pub fn Sieve.next(s: Sieve, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64 requires from <= to && to <= d.len() {
+    match s.count {
+        1 => s.search(1, d, from, to, mut c)
+        2 => s.search(2, d, from, to, mut c)
+        _ => s.search(3, d, from, to, mut c)
+    }
 }
 
 @inline(always) @overflow(wrap)
-priv fn Sieve.block(s: Sieve, d: [u8], at: u64) -> u32 {
-    let m = misses(s.lo[0], s.hi[0], std.simd.u8x32.load_slice(d, at))
-    if s.count > 1 { m = m | misses(s.lo[1], s.hi[1], std.simd.u8x32.load_slice(d, at + 1)) }
-    if s.count > 2 { m = m | misses(s.lo[2], s.hi[2], std.simd.u8x32.load_slice(d, at + 2)) }
-    ~m.bitmask()
-}
-
-/// The same for just the first set.
-@inline(always)
-pub fn Sieve.block_of_one(s: Sieve, d: [u8], at: u64) -> u32 { ~misses(s.lo[0], s.hi[0], std.simd.u8x32.load_slice(d, at)).bitmask() }
-
-/// The next place in `d[from..to]` where bytes pass, or `to`.
-@overflow(wrap)
-pub fn Sieve.next(s: Sieve, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64 requires from <= to && to <= d.len() {
+priv fn Sieve.search(s: Sieve, count: u64, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64 {
     let base = c.base
     let mask: u32 = 0
     if from - base < STRIDE { mask = c.mask & (std.u32.MAX << (from - base).to_u32()) } else { base = from - STRIDE }
@@ -245,7 +266,7 @@ pub fn Sieve.next(s: Sieve, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64 r
         while mask != 0 {
             let p = base + mask.trailing_zeros().to_u64()
             if p >= to { return to }
-            if s.passes(d, p) {
+            if s.lets(count, d, p) {
                 c.base = base
                 c.mask = mask
                 return p
@@ -253,14 +274,33 @@ pub fn Sieve.next(s: Sieve, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64 r
             mask &= mask - 1
         }
         base += STRIDE
-        while base < to && base + STRIDE + 2 <= d.len() {
-            mask = s.block(d, base)
-            if mask != 0 { break }
+        // Where there was something, there is often more.
+        if base < to && base + STRIDE + 2 <= d.len() {
+            mask = bits_of(s.block(count, d, base))
+            if mask != 0 { continue }
             base += STRIDE
         }
+        while base < to && base + 2 * STRIDE + 2 <= d.len() {
+            let x = s.block(count, d, base)
+            let y = s.block(count, d, base + STRIDE)
+            if !((x | y) == std.simd.u8x32.splat(0)).all() {
+                mask = bits_of(x)
+                if mask == 0 {
+                    base += STRIDE
+                    mask = bits_of(y)
+                }
+                break
+            }
+            base += 2 * STRIDE
+        }
         if mask != 0 { continue }
+        if base < to && base + STRIDE + 2 <= d.len() {
+            // One block is left, and the next round starts with one.
+            base -= STRIDE
+            continue
+        }
         while base < to {
-            if s.passes(d, base) {
+            if s.lets(count, d, base) {
                 c.base = FAR
                 return base
             }
@@ -283,12 +323,12 @@ pub fn Sieve.next_run(s: Sieve, d: [u8], from: u64, to: u64, mut c: Cursor, mut 
     let mask: u32 = 0
     if from - base < STRIDE { mask = c.mask & (std.u32.MAX << (from - base).to_u32()) } else {
         base = from
-        if base + STRIDE + 2 <= d.len() { mask = s.block(d, base) }
+        if base + STRIDE + 2 <= d.len() { mask = s.block_of_one(d, base) }
     }
     while mask == 0 && base + STRIDE + 2 <= d.len() {
         base += STRIDE
         if base >= to { return to }
-        if base + STRIDE + 2 <= d.len() { mask = s.block(d, base) }
+        if base + STRIDE + 2 <= d.len() { mask = s.block_of_one(d, base) }
     }
     if mask == 0 {
         // Close to the end of the buffer.
@@ -311,7 +351,7 @@ pub fn Sieve.next_run(s: Sieve, d: [u8], from: u64, to: u64, mut c: Cursor, mut 
             while end < to && has(s.sets[0], d[end]) { end += 1 }
             return p
         }
-        mask = s.block(d, base)
+        mask = s.block_of_one(d, base)
         rest = ~mask
         off = 0
     }
