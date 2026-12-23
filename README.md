@@ -158,6 +158,7 @@ What differs, all of it on purpose:
 - Ranges go by code point, so `[a-é]` works in every UTF-8 locale and `[a-z]` has no `é` in it. GNU sed refuses the first in `C.UTF-8`, and elsewhere goes by the locale's order.
 - Back references to groups in loops, as in `\(a*\)*b\1`, find the longest match. GNU sed can miss it, print garbage or crash.
 - `^` and `\b` count each time around a group. GNU sed takes both commas of `x,,` for `(\b,)+`, though there is no edge between them, and finds nothing in `xaxa` for `(x|^a)+`.
+- What a pattern finds in a line never depends on the lines before. With GNU sed, `(x[^,]{1,3})\>` finds `x-x` in `x-x-`, but all of it if a line with `x b` came first.
 - `\U` and `\L` leave bytes beyond ASCII alone in the C locale. GNU sed makes them all `\xFF`.
 - When a script has a mistake, the files it would write to are left alone. GNU sed empties them first.
 - On a Linux without the GNU C library's locales, such as Alpine, letters beyond ASCII are those of Unicode.
