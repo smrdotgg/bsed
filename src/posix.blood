@@ -11,7 +11,6 @@ pub shareable extern service Calls {
     fn mark(new: i32) -> i32 = "setlogmask";
     /// In seconds. `out` can be zero.
     fn time(out: u64) -> i64 = "time";
-    fn leave(code: i32) = "_exit";
     @c_symbol("bsed_patch_page") fn patch_page() -> std.ffi.CFn<fn(i32, u64, u64)>;
 }
 

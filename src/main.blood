@@ -50,10 +50,7 @@ priv fn run(program: std.bytes.Bytes) -> u8 needs { std.os.Libc, std.tasks.Tasks
     let script = read?
     if line.o.in_place.is_some() && line.files.is_empty() { return fail bsed.fault.Fault.new("no input files", bsed.fault.PANIC) }
     let m = bsed.machine.Machine.new(move line.o, move script, line.files, l, program)
-    let code = m.run()?
-    // Everything is written, and the system is quicker to clean up.
-    bsed.posix.Calls.leave(code.to_i32())
-    code
+    m.run()?
 }
 
 priv fn show(text: str) -> u8 needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
