@@ -53,6 +53,9 @@ pub struct Stage {
     pub is_range: bool
     pub until: u32
     pub command: u64
+    /// Or it's for line `first` and every `by`th from there on.
+    pub first: u64
+    pub by: u64
     /// Which edit or map it is.
     pub which: u64
     pub regex: u32
@@ -66,7 +69,7 @@ pub struct Stage {
 
 pub fn Stage.new(act: Act) -> Stage {
     Stage {
-        act, guard: ALL, negated: false, is_range: false, until: NONE, command: 0, which: 0, regex: NONE, show: .All,
+        act, guard: ALL, negated: false, is_range: false, until: NONE, command: 0, first: 0, by: 0, which: 0, regex: NONE, show: .All,
         table: [], inner: [], front: bsed.page.Page.new(), back: bsed.page.Page.new(),
     }
 }
@@ -121,6 +124,8 @@ pub struct Tools {
     spare: std.bytes.Bytes
     /// A range is over for good.
     pub settled: bool
+    /// The number of the first line to work on, for steps.
+    pub line: u64
 }
 
 pub fn Tools.new(s: bsed.script.Script, l: bsed.locale.Locale, delim: u8) -> Tools needs { bsed.locale.C } {
@@ -150,7 +155,7 @@ pub fn Tools.new(s: bsed.script.Script, l: bsed.locale.Locale, delim: u8) -> Too
     }
     let t = Tools {
         upper: bsed.bulk.Table.new(up), lower: bsed.bulk.Table.new(down), are_bytes, are_ascii,
-        edits: s.edits.clone(), fillings: [], tables: [], maps: s.maps.clone(), wides: [], texts: [], l, delim, groups: [], spare: std.bytes.Bytes.new(), settled: false,
+        edits: s.edits.clone(), fillings: [], tables: [], maps: s.maps.clone(), wides: [], texts: [], l, delim, groups: [], spare: std.bytes.Bytes.new(), settled: false, line: 1,
     }
     for e in mut t.edits {
         if e.regex != bsed.script.AGAIN && s.regexes[e.regex.to_u64()].is_grouped() {
@@ -248,11 +253,13 @@ priv struct Picker {
     to: u64
     /// The next lines that the guard matches, if they are known.
     hit: bsed.regex.Span
-    waiting: bool
+    lines: bsed.bulk.Ends
+    /// How many lines to pass before the next one of a step.
+    skip: u64
 }
 
 priv fn Picker.new(from: u64, to: u64) -> Picker {
-    Picker { c: bsed.hunt.FRESH, ends: bsed.hunt.FRESH, at: from, to, hit: bsed.regex.Span { from: to, to }, waiting: false }
+    Picker { c: bsed.hunt.FRESH, ends: bsed.hunt.FRESH, at: from, to, hit: bsed.regex.Span { from: to, to }, lines: bsed.bulk.Ends.new(from), skip: 0 }
 }
 
 /// Finds the next line at `at` or later that pattern `which` matches, with its end.
@@ -275,6 +282,13 @@ pub fn next_line(mut rx: Vec<bsed.regex.Regex>, which: u32, d: [u8], at: u64, to
 
 /// The next lines that the guard matches. False if there are no more.
 priv fn Picker.next_hit(mut p: Picker, s: Stage, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, mut t: Tools, d: [u8]) -> bool needs { bsed.locale.C } {
+    if s.by > 0 {
+        let from = if p.skip == 0 { p.at } else { p.lines.pass(d, p.to, p.skip, t.delim) }
+        if from >= p.to { return false }
+        p.hit = bsed.regex.Span { from, to: p.lines.pass(d, p.to, 1, t.delim) }
+        p.skip = s.by - 1
+        return true
+    }
     if !s.is_range { return find_line(mut rx, s.guard, d, p.at, p.to, t.delim, mut p.c, mut p.hit) }
     let from = p.at
     let at = p.at
@@ -338,6 +352,7 @@ pub fn run(mut stages: Vec<Stage>, mut rx: Vec<bsed.regex.Regex>, mut ranges: Ve
 /// Does its part on the lines `d[from..to]`. False if they stay as they are.
 priv fn Stage.work(mut s: Stage, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, mut t: Tools, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) -> bool needs { bsed.locale.C } {
     let p = Picker.new(from, to)
+    if s.by > 0 { p.skip = if t.line <= s.first { s.first - t.line } else { (s.by - (t.line - s.first) % s.by) % s.by } }
     if s.guard < NONE { rx[s.guard.to_u64()].begin_briefly() }
     if s.until < NONE { rx[s.until.to_u64()].begin_briefly() }
     let r = bsed.regex.Span { from, to }

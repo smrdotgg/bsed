@@ -34,7 +34,7 @@ WHOLE = [
 ]
 
 # These have gone wrong before.
-KNOWN = [('/^$/,${/a/d\n}', 'prose'), ('1,${/a/d;s/1/one/g\n}', 'prose')] + [(s, f) for s in WHOLE[:9] for f in ('prose', 'numbers', 'blank')] + [('$!N;$!D', 'long'), ('$!N;P;D', 'numbers')]
+KNOWN = [('/^$/,${/a/d\n}', 'prose'), ('1,${/a/d;s/1/one/g\n}', 'prose')] + [(s, f) for s in WHOLE[:9] for f in ('prose', 'numbers', 'blank')] + [('$!N;$!D', 'long'), ('$!N;P;D', 'numbers')] + [(s, f) for s in ('p;n', 'n;n;s/a/A/g', '0~3G') for f in ('prose', 'numbers', 'open')]
 
 
 def make(r, where):
@@ -65,7 +65,7 @@ def make(r, where):
     return list(files)
 
 
-def ranges(r):
+def ranges(r, _):
     """Lines in bulk, with ranges from one pattern to another."""
     name = r.choice(list(ENDS))
     one = lambda: f'{r.choice(ENDS[name])},{r.choice(ENDS[name] + ["$"])}{r.choice(VERBS)}'
@@ -74,6 +74,15 @@ def ranges(r):
         script.insert(0, r.choice(BEFORE))
     # Lines there are far longer than a block, or have no end.
     return '\n'.join(script), r.choice([name, name, 'long', 'open']) if name == 'prose' else name
+
+
+def counted(r, names):
+    """Every so many lines, with a step or with `n`."""
+    verb = lambda: r.choice(VERBS + ['/a/d', '/1/s/$/!/', 's/^/>/', '{/0$/p\n}'])
+    if r.random() < .5:
+        some = [verb() for _ in range(r.randint(1, 4))]
+        return '\n'.join('\n'.join([x, 'n'][:r.randint(1, 2) if r.random() < .3 else 2]) for x in some), r.choice(names)
+    return '\n'.join(r.choice([f'{r.randint(0, 5)}~{r.randint(1, 5)}', f'{r.randint(0, 999)}~{r.randint(1, 99)}', '', '/a/']) + verb() for _ in range(r.randint(1, 3))), r.choice(names)
 
 
 def steps(r, names):
@@ -110,7 +119,7 @@ def main():
         names = make(r, where)
         known = list(KNOWN)
         while time.monotonic() < end or known:
-            script, name = known.pop() if known else ranges(r) if r.random() < .5 else steps(r, names)
+            script, name = known.pop() if known else r.choice([ranges, ranges, steps, steps, counted])(r, names)
             args = r.choice([[], [], ['-n'], ['-s'], ['-z']] if count >= len(KNOWN) else [[]]) + [script] + [name] * (r.choice([1, 1, 2]) if count >= len(KNOWN) else 2 if script[:2] == '$!' else 1)
             seen = []
             # bsed looks right at files that nobody has touched for a while, and reads others.

@@ -14,11 +14,13 @@ pub struct Plan {
     /// Nothing carries over from one line to the next, except whether they are in a range between two
     /// patterns.
     pub is_free: bool
+    /// It matters which number lines have.
+    pub has_steps: bool
     /// Lines that one of these patterns matches have to be taken one at a time after all.
     pub triggers: Vec<u32>
 }
 
-pub fn Plan.none() -> Plan { Plan { good: false, stages: [], until: 0, minds_last: false, is_free: false, triggers: [] } }
+pub fn Plan.none() -> Plan { Plan { good: false, stages: [], until: 0, minds_last: false, is_free: false, has_steps: false, triggers: [] } }
 
 /// Whether nothing comes of any of the lines.
 pub fn Plan.drops(p: Plan) -> bool { p.good && p.triggers.is_empty() && p.stages.len() == 1 && p.stages[0].is_cut() }
@@ -58,6 +60,63 @@ pub fn is_clear(s: bsed.script.Script) -> bool {
     true
 }
 
+/// The same script with one line for each cycle, if every cycle takes the same number of lines with
+/// `n`. Commands are for every so many lines then: `n;d` turns into `2~2d`. None if it isn't like that,
+/// or if [[make]] has no use for the result.
+pub fn unroll(s: bsed.script.Script, l: bsed.locale.Locale, quiet: bool, delim: u8) -> Option<bsed.script.Script> needs { bsed.locale.C } {
+    let by: u64 = 1
+    let depth: u64 = 0
+    let ends = false
+    for c in s.commands {
+        match c.name {
+            '{' => depth += 1
+            '}' => depth -= 1
+            'n' => {
+                let always = c.from is .Always && c.to is .Nowhere && !c.negated
+                if ends || depth > 0 || !always { return .None }
+                by += 1
+            }
+            // These end a cycle early.
+            'd' | 'c' => ends = true
+            'D' | 'N' | 'b' | 't' | 'T' | ':' | 'q' | 'Q' => return .None
+            _ => {}
+        }
+    }
+    if by == 1 { return .None }
+    let out = s.clone()
+    out.commands.clear()
+    let first: u64 = 1
+    let i: u64 = 0
+    while i < s.commands.len() {
+        if s.commands[i].name == 'n' {
+            first += 1
+            i += 1
+            continue
+        }
+        let end = i
+        while end < s.commands.len() && s.commands[end].name != 'n' { end += 1 }
+        let head = s.commands[i]
+        let is_one = end == i + 1 || head.name == '{' && head.target + 1 >= end
+        let step: bsed.script.From = .Step { first, by }
+        let from = out.commands.len()
+        if !(is_one && head.from is .Always && head.to is .Nowhere && !head.negated) {
+            out.commands.push(bsed.script.Command { from: step, to: .Nowhere, negated: false, name: '{', target: from + 1 + end - i, number: .None, text: std.bytes.Bytes.new(), which: 0 })
+        }
+        let shift = out.commands.len()
+        for k in i..end {
+            let c = s.commands[k].clone()
+            if c.name == '{' { c.target = c.target - i + shift }
+            if shift == from && k == i { c.from = step }
+            out.commands.push(move c)
+        }
+        if shift > from { out.commands.push(bsed.script.Command { from: .Always, to: .Nowhere, negated: false, name: '}', target: 0, number: .None, text: std.bytes.Bytes.new(), which: 0 }) }
+        i = end
+    }
+    let idle = Vec.filled(out.commands.len(), bsed.script.Range { phase: .Idle, end: 0 })
+    if !is_clear(out) || !make(out, bsed.flow.Tools.new(out, l, delim), idle, quiet, delim, 1).good { return .None }
+    .Some(out)
+}
+
 priv struct Planner {
     line: u64
     until: u64
@@ -66,6 +125,11 @@ priv struct Planner {
     is_free: bool
     /// Stages after this one couldn't tell lines apart.
     broken: bool
+    /// Stages after this one don't get all lines, or more than there were.
+    recounts: bool
+    /// This is about what's in a block.
+    inside: bool
+    has_steps: bool
     /// Nobody keeps track of some range, which is fine if it never matters again.
     slips: bool
     /// The pattern used last, if that is clear.
@@ -133,7 +197,7 @@ priv fn Planner.leave(mut p: Planner, s: bsed.script.Script, ranges: Vec<bsed.sc
 
 /// Finds out what to do from line `line` on.
 pub fn make(s: bsed.script.Script, t: bsed.flow.Tools, ranges: Vec<bsed.script.Range>, quiet: bool, delim: u8, line: u64) -> Plan {
-    let p = Planner { line, until: FOREVER, quiet, minds_last: false, is_free: true, broken: false, slips: false, last: bsed.script.AGAIN, printer: FOREVER, holds_nothing: true, left: Vec.filled(s.commands.len(), false), triggers: [] }
+    let p = Planner { line, until: FOREVER, quiet, minds_last: false, is_free: true, broken: false, recounts: false, inside: false, has_steps: false, slips: false, last: bsed.script.AGAIN, printer: FOREVER, holds_nothing: true, left: Vec.filled(s.commands.len(), false), triggers: [] }
     p.leave(s, ranges)
     let printers: u64 = 0
     for i in 0..s.commands.len() {
@@ -155,7 +219,7 @@ pub fn make(s: bsed.script.Script, t: bsed.flow.Tools, ranges: Vec<bsed.script.R
     }
     if p.slips && p.until != FOREVER { good = false }
     let triggers = p.triggers.clone()
-    Plan { good, stages: if good { move stages } else { [] }, until: p.until, minds_last: p.minds_last, is_free: p.is_free && triggers.is_empty(), triggers: move triggers }
+    Plan { good, stages: if good { move stages } else { [] }, until: p.until, minds_last: p.minds_last, is_free: p.is_free && triggers.is_empty(), has_steps: p.has_steps, triggers: move triggers }
 }
 
 /// Whether nothing from command `from` on can be noticed, once everything has been printed.
@@ -212,7 +276,8 @@ priv fn Planner.look(mut p: Planner, c: bsed.script.Command, r: bsed.script.Rang
         .Last => return .No
         .Step { first, by } => {
             if n < first { return p.till(first - 1, .No) }
-            return if by == 1 && c.to is .Nowhere { .Yes } else { .Unclear }
+            if c.to is .Nowhere { return if by == 1 { .Yes } else if p.inside || p.recounts || p.broken { .Unclear } else { .Ask } }
+            return .Unclear
         }
         .Match { which: _ } => {
             match c.to {
@@ -253,6 +318,12 @@ priv fn Planner.guard(mut p: Planner, s: bsed.script.Script, i: u64, mut g: bsed
         if !s.regexes[g.guard.to_u64()].is_local() { return .None }
         p.last = g.guard
     } else { g.guard = bsed.flow.NONE }
+    if c.from is .Step { first, by } {
+        g.first = first
+        g.by = by
+        p.has_steps = true
+        return .Some(())
+    }
     match c.to {
         .Nowhere | .Line { n: _ } => {}
         _ => {
@@ -279,6 +350,15 @@ priv fn add_map(mut out: Vec<bsed.flow.Stage>, move g: bsed.flow.Stage) {
         }
     }
     out.push(move g)
+}
+
+/// The same for a block that is only for some lines.
+priv fn Planner.visit_inside(mut p: Planner, s: bsed.script.Script, t: bsed.flow.Tools, ranges: Vec<bsed.script.Range>, delim: u8, from: u64, to: u64, mut out: Vec<bsed.flow.Stage>) -> Option<()> {
+    let was = p.inside
+    p.inside = true
+    let _ = p.visit(s, t, ranges, delim, from, to, mut out)?
+    p.inside = was
+    .Some(())
 }
 
 /// Adds stages for the commands from `from` to `to`. True if none after them matter. None if it
@@ -318,11 +398,12 @@ priv fn Planner.visit(mut p: Planner, s: bsed.script.Script, t: bsed.flow.Tools,
                     // The other lines go on after the block.
                     if !p.is_over(s, ranges, c.target) { return .None }
                     g.act = .Keep
+                    p.recounts = true
                     out.push(move g)
                     i += 1
                     continue
                 }
-                let _ = p.visit(s, t, ranges, delim, i + 1, c.target, mut g.inner)?
+                p.visit_inside(s, t, ranges, delim, i + 1, c.target, mut g.inner)?
                 if p.last != guard || g.is_range { p.last = bsed.script.AGAIN }
                 // Someone has to notice where a range ends.
                 if !g.inner.is_empty() || g.is_range { out.push(move g) }
@@ -339,12 +420,13 @@ priv fn Planner.visit(mut p: Planner, s: bsed.script.Script, t: bsed.flow.Tools,
                 if p.quiet && p.printer > i && p.printer < c.target {
                     if !p.is_over(s, ranges, c.target) { return .None }
                     g.act = .Cut
+                    p.recounts = true
                     out.push(move g)
                     i += 1
                     continue
                 }
                 g.negated = !g.negated
-                let _ = p.visit(s, t, ranges, delim, i + 1, c.target, mut g.inner)?
+                p.visit_inside(s, t, ranges, delim, i + 1, c.target, mut g.inner)?
                 if p.last != guard || g.is_range { p.last = bsed.script.AGAIN }
                 // Someone has to notice where a range ends.
                 if !g.inner.is_empty() || g.is_range { out.push(move g) }
@@ -361,7 +443,10 @@ priv fn Planner.visit(mut p: Planner, s: bsed.script.Script, t: bsed.flow.Tools,
                 g.regex = r
                 // Looking for the same thing twice is no use.
                 if g.guard == r && !g.negated && !g.is_range { g.guard = bsed.flow.ALL }
-                if e.print != .No { g.show = if p.quiet { .Changed } else { .Double } }
+                if e.print != .No {
+                    g.show = if p.quiet { .Changed } else { .Double }
+                    p.recounts = true
+                }
                 if r != guard || g.is_range { p.last = if truth == .Yes { r } else { bsed.script.AGAIN } }
                 for q in e.parts { if bsed.bulk.has(q.text.view_of(), delim) { p.broken = true } }
                 if e.print != .No && !p.quiet { p.broken = true }
@@ -385,6 +470,7 @@ priv fn Planner.visit(mut p: Planner, s: bsed.script.Script, t: bsed.flow.Tools,
             'd' => {
                 if p.broken { return .None }
                 g.act = .Cut
+                p.recounts = true
                 out.push(move g)
                 if truth == .Yes { return .Some(true) }
             }
@@ -393,6 +479,7 @@ priv fn Planner.visit(mut p: Planner, s: bsed.script.Script, t: bsed.flow.Tools,
                     if !prints { return .None }
                     if truth == .Ask {
                         g.act = .Keep
+                        p.recounts = true
                         out.push(move g)
                     }
                     if (c.name == 'P' && p.broken) || !p.is_over(s, ranges, i + 1) { return .None }

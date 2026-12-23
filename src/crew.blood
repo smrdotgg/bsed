@@ -53,6 +53,8 @@ priv linear struct Crew {
     common: std.sync.Mutex<Common>
     out: i32
     counts: bool
+    /// The number of the first line in each block, if anyone wants to know that before.
+    lines: Vec<u64>
 }
 
 /// Everything that a thread needs for itself.
@@ -71,12 +73,21 @@ priv fn size_for(p: Part) -> u64 needs { std.os.Libc } {
 }
 
 /// Runs the stages on a part of a file and writes the result to `out`. The lines are counted if
-/// `counts` says so. This only stops early if the file has got shorter.
-pub fn run(p: Part, stages: Vec<bsed.flow.Stage>, regexes: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, tools: bsed.flow.Tools, out: i32, counts: bool) -> Reached needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C, bsed.posix.Calls } fails { Trouble } {
+/// `counts` says so. If the number of the first one is needed, that's `line`, or else 0. This only stops early if the file has got shorter.
+pub fn run(p: Part, stages: Vec<bsed.flow.Stage>, regexes: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, tools: bsed.flow.Tools, out: i32, counts: bool, line: u64) -> Reached needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C, bsed.posix.Calls } fails { Trouble } {
     let workers = size_for(p)
     let lane = bsed.lane.Lane.new((p.to - p.from + BLOCK - 1) / BLOCK, workers)
     let common = Common { ready: Vec.from_fn(lane.slots) { _ => .None }, free: [], trouble: .None, reached: Reached { at: p.from, lines: 0 }, ranges: ranges.clone(), guess: ranges.clone(), guessed: 0 }
-    let q = Crew { view: bsed.view.View.new(p.raw, p.to), lane: move lane, common: std.sync.Mutex.new(move common), out, counts }
+    let view = bsed.view.View.new(p.raw, p.to)
+    let lines: Vec<u64> = []
+    if line > 0 {
+        let next = line
+        lines = bsed.relay.count_lines(p.raw, p.from, p.to, BLOCK, workers, tools.delim, view.text()[..if view.is_whole() { p.to } else { 0 }]).map { n =>
+            next += n
+            next - n
+        }
+    }
+    let q = Crew { view: move view, lane: move lane, common: std.sync.Mutex.new(move common), out, counts, lines }
     let _ = std.tasks.run_workers(workers) { _ =>
         let w = Worker {
             stages: stages.clone(), regexes: regexes.clone(), ranges: [], tools: tools.clone(),
@@ -84,7 +95,7 @@ pub fn run(p: Part, stages: Vec<bsed.flow.Stage>, regexes: Vec<bsed.regex.Regex>
         }
         q.work(p, mut w)
     }
-    let Crew { view, lane, common, out: _, counts: _ } = move q
+    let Crew { view, lane, common, out: _, counts: _, lines: _ } = move q
     lane.close()
     view.close()
     let left = common.into_inner()
@@ -118,6 +129,7 @@ priv fn Crew.make(q: Crew, p: Part, i: u64, move before: Vec<bsed.script.Range>,
         if d.mapped { find_block(q.view.text(), p, i, w.tools.delim, mut d) } else if try { read_block(p, i, w.tools.delim, mut d)? } is .Err(e) { q.give_up(Trouble { reading: true, errno: e }) }
         w.ranges = d.before.clone()
         if q.counts { d.lines = std.bytes.count_byte(q.text_of(d), w.tools.delim) }
+        if !q.lines.is_empty() { w.tools.line = q.lines[i] }
         let text = q.text_of(d)
         d.changed = bsed.flow.run(mut w.stages, mut w.regexes, mut w.ranges, mut w.tools, text, 0, text.len(), mut w.front, mut w.back)
         if !d.mapped || q.view.is_whole() { break }

@@ -160,3 +160,40 @@ pub fn skip_lines(d: [u8], from: u64, to: u64, n: u64, delim: u8, mut count: u64
     }
     at
 }
+
+/// Goes from one end of a line to the next: `mask` has a bit for each from `base` on that is still
+/// ahead. Everything after `base + STRIDE` hasn't been looked at.
+@derive(Copy)
+pub struct Ends { base: u64, mask: u32 }
+
+/// To start with the line at `at`.
+@overflow(wrap)
+pub fn Ends.new(at: u64) -> Ends { Ends { base: at - STRIDE, mask: 0 } }
+
+/// Where the line starts that is `n` lines on, one at least, or `to` if there are fewer.
+@inline @overflow(wrap)
+pub fn Ends.pass(mut e: Ends, d: [u8], to: u64, n: u64, delim: u8) -> u64 requires to <= d.len() {
+    let left = n
+    loop {
+        let count = e.mask.popcount().to_u64()
+        if count >= left {
+            for _ in 1..left { e.mask &= e.mask - 1 }
+            let p = e.base + e.mask.trailing_zeros().to_u64()
+            e.mask &= e.mask - 1
+            return std.num.min(p + 1, to)
+        }
+        left -= count
+        e.base += STRIDE
+        if e.base >= to {
+            e.mask = 0
+            e.base -= STRIDE
+            return to
+        }
+        if e.base + STRIDE <= d.len() {
+            e.mask = (std.simd.u8x32.load_slice(d, e.base) == std.simd.u8x32.splat(delim)).bitmask()
+        } else {
+            e.mask = 0
+            for i in e.base..to { if d[i] == delim { e.mask |= 1u32 << (i - e.base).to_u32() } }
+        }
+    }
+}

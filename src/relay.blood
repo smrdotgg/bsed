@@ -74,28 +74,34 @@ priv linear struct Census { next: std.sync.Atomic<u64>, counts: std.sync.Mutex<V
 
 /// How many lines at the start of each block aren't where a cycle starts that takes `stride` lines.
 priv fn find_skips(t: Track, block: u64, workers: u64, stride: u64, delim: u8) -> Vec<u64> needs { std.os.Libc, std.tasks.Tasks } {
-    let blocks = (t.to - t.from + block - 1) / block
-    let q = Census { next: std.sync.Atomic.new(0u64), counts: std.sync.Mutex.new(Vec.filled(blocks, 0u64)) }
-    let _ = std.tasks.run_workers(workers) { _ => q.work(t, block, blocks, delim) }
-    let Census { next: _, counts } = move q
-    let out: Vec<u64> = []
     let before: u64 = 0
-    for c in counts.into_inner() {
-        out.push((stride - before % stride) % stride)
+    count_lines(t.raw, t.from, t.to, block, workers, delim, []).map { c =>
+        let skip = (stride - before % stride) % stride
         before += c
+        skip
     }
-    out
 }
 
-priv fn Census.work(q: Census, t: Track, block: u64, blocks: u64, delim: u8) needs { std.os.Libc } {
-    let b = std.bytes.Bytes.zeroed(1 << 16)
+/// How many lines start in each block of a part of a file. If the file is in memory, that is `text`.
+pub fn count_lines(raw: i32, from: u64, to: u64, block: u64, workers: u64, delim: u8, text: [u8]) -> Vec<u64> needs { std.os.Libc, std.tasks.Tasks } {
+    let blocks = (to - from + block - 1) / block
+    let q = Census { next: std.sync.Atomic.new(0u64), counts: std.sync.Mutex.new(Vec.filled(blocks, 0u64)) }
+    let _ = std.tasks.run_workers(workers) { _ => q.work(raw, from, to, block, blocks, delim, text) }
+    let Census { next: _, counts } = move q
+    counts.into_inner()
+}
+
+priv fn Census.work(q: Census, raw: i32, from: u64, to: u64, block: u64, blocks: u64, delim: u8, text: [u8]) needs { std.os.Libc } {
+    let b = std.bytes.Bytes.new()
+    if text.len() < to { b = std.bytes.Bytes.zeroed(1 << 16) }
     loop {
         let i = q.next.fetch_add(1, .Relaxed)
         if i >= blocks { return }
         // A line starts after the end of another, or where all starts.
         let first: u64 = if i == 0 { 1 } else { 0 }
-        let from = t.from + i * block - (1 - first)
-        let count = first + count_ends(t.raw, from, std.num.min(t.from + (i + 1) * block, t.to) - 1, delim, mut b)
+        let start = from + i * block - (1 - first)
+        let end = std.num.min(from + (i + 1) * block, to) - 1
+        let count = first + (if text.len() < to { count_ends(raw, start, end, delim, mut b) } else { std.bytes.count_byte(text[start..end], delim) })
         q.counts.with { mut x => x[i] = count }
     }
 }

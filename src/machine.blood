@@ -183,6 +183,8 @@ priv fn code_of(s: bsed.script.Script, i: u64) -> Code {
 
 pub fn Machine.new(move o: Options, move s: bsed.script.Script, files: Vec<std.bytes.Bytes>, l: bsed.locale.Locale, program: std.bytes.Bytes) -> Machine needs { bsed.locale.C } {
     let separate = o.separate || o.in_place.is_some()
+    // Numbers of lines don't start over then.
+    if !separate && !o.debug && !o.unbuffered && bsed.plan.unroll(s, l, o.quiet || s.quiet, o.delim) is .Some(x) { s = x }
     let input = bsed.input.Input.new(files, separate, o.delim, o.unbuffered)
     let readers: Vec<Option<bsed.input.Input>> = []
     for _ in 0..s.readers.len() { readers.push(.None) }
@@ -537,6 +539,7 @@ priv fn Machine.glide(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed
         if m.plan.until != NOWHERE { end = bsed.bulk.skip_lines(m.input.d.view_of(), at, end, m.plan.until - n + 1, m.o.delim, mut count) } else if m.counts {
             count = std.bytes.count_byte(m.input.d.view_range(at, end), m.o.delim)
         }
+        m.tools.line = n
         let changed = bsed.flow.run(mut m.plan.stages, mut m.s.regexes, mut m.ranges, mut m.tools, m.input.d.view_of(), at, end, mut m.front, mut m.back)
         if !changed || m.front.len > 0 {
             m.end_line()?
@@ -569,7 +572,7 @@ priv fn Machine.share(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed
     let .Some((from, to)) = m.input.rest(m.plan.minds_last, bsed.crew.LEAST) else { return }
     let part = bsed.crew.Part { raw: m.input.raw, from, to }
     if try { m.streams[m.main].flush()? } is .Err(b) { return fail b.fault() }
-    match try { bsed.crew.run(part, m.plan.stages, m.s.regexes, mut m.ranges, m.tools, m.streams[m.main].raw, m.counts)? } {
+    match try { bsed.crew.run(part, m.plan.stages, m.s.regexes, mut m.ranges, m.tools, m.streams[m.main].raw, m.counts, if m.plan.has_steps { m.input.line + 1 } else { 0 })? } {
         .Ok(r) => m.input.skip_to(r.at, r.lines)
         .Err(t) => return fail if t.reading { m.unreadable(t.errno) } else { m.streams[m.main].broken(t.errno) }
     }
