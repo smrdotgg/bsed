@@ -5,7 +5,7 @@ usage: bench/bench.py BSED [--gnu SED] [--rivals DIR] [--runs N] [--scale X] [--
 
 Runs alternate between the programs, output goes to /dev/null unless a case says otherwise, and
 inputs are in the page cache. Each case first checks that both print the same bytes. The figures
-are medians.
+are medians of --runs runs, or five times as many if one takes less than a tenth of a second.
 
 --rivals adds the programs in a folder, such as rivals.sh makes. Only those that print the same as
 GNU sed are timed. --part does every Nth case, to spread them over machines.
@@ -238,10 +238,10 @@ def compare(tools, commands, locale, runs, writes=False):
     seen = [digest(c, locale) for c in commands]
     want = seen[0][0]
     wrong = {t: d if d in ("slow", "fails") else "differs" for t, (d, _) in zip(tools, seen) if d != want}
-    # Slow ones don't need as many runs.
-    chosen = [(t, c, runs if took < 3 else 2) for t, c, (_, took) in zip(tools, commands, seen) if t not in wrong]
+    # Slow ones don't need as many runs, and in the time of fast ones there is more chance.
+    chosen = [(t, c, runs * 5 if took < 0.1 else runs if took < 3 else 2) for t, c, (_, took) in zip(tools, commands, seen) if t not in wrong]
     taken = [[] for _ in chosen]
-    for i in range(runs):
+    for i in range(max((n for _, _, n in chosen), default=0)):
         # Whoever goes first changes, in case one run affects the next.
         for j in sorted(range(len(chosen)), reverse=i % 2):
             if i < chosen[j][2]: taken[j].append(run(chosen[j][1], locale, writes))
