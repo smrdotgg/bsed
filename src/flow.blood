@@ -267,7 +267,7 @@ priv fn find_line(mut rx: Vec<bsed.regex.Regex>, which: u32, d: [u8], at: u64, t
 
 /// Where the next line starts that pattern `which` matches, or `to`.
 pub fn next_line(mut rx: Vec<bsed.regex.Regex>, which: u32, d: [u8], at: u64, to: u64, delim: u8) -> u64 needs { bsed.locale.C } {
-    rx[which.to_u64()].begin(false)
+    rx[which.to_u64()].begin_briefly()
     let c = bsed.hunt.FRESH
     let line = bsed.regex.Span { from: at, to: at }
     if find_line(mut rx, which, d, at, to, delim, mut c, mut line) { line.from } else { to }
@@ -338,8 +338,8 @@ pub fn run(mut stages: Vec<Stage>, mut rx: Vec<bsed.regex.Regex>, mut ranges: Ve
 /// Does its part on the lines `d[from..to]`. False if they stay as they are.
 priv fn Stage.work(mut s: Stage, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, mut t: Tools, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) -> bool needs { bsed.locale.C } {
     let p = Picker.new(from, to)
-    if s.guard < NONE { rx[s.guard.to_u64()].begin(false) }
-    if s.until < NONE { rx[s.until.to_u64()].begin(false) }
+    if s.guard < NONE { rx[s.guard.to_u64()].begin_briefly() }
+    if s.until < NONE { rx[s.until.to_u64()].begin_briefly() }
     let r = bsed.regex.Span { from, to }
     // Everything before is in `out` in its new form.
     let copied = from

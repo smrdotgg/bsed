@@ -500,14 +500,14 @@ pub const UNSURE: u64 = std.u64.MAX - 1
 /// Follows the table until it doesn't know, the match can't go on, or only the next byte tells
 /// whether it's one. Returns the entry that says so, or the last one at `end`.
 @inline(always) @overflow(wrap)
-priv fn follow(t: [u32], c: [u8; 256], d: [u8], mut i: u64, end: u64, mut state: u32, mut last: u64) -> u32 requires end <= d.len() {
+priv fn follow(t: [u32], c: [u8; 256], d: [u8], mut i: u64, end: u64, mut state: u32, mut last: u64, brief: bool) -> u32 requires end <= d.len() {
     let at = i
     let s = state
     let y = s
     while at < end {
         y = t[(s & ROW).to_u64() + c[d[at].to_u64()].to_u64()]
         if y >= SURE {
-            if y >= PERHAPS { break }
+            if y >= PERHAPS || brief { break }
             last = at + 1
         }
         s = y
@@ -519,17 +519,20 @@ priv fn follow(t: [u32], c: [u8; 256], d: [u8], mut i: u64, end: u64, mut state:
 }
 
 /// Where the longest match that starts at `from` ends, going no further than `end`. `prev` is what
-/// comes before.
-pub fn Auto.longest(mut a: Auto, n: bsed.nfa.Nfa, d: [u8], from: u64, end: u64, prev: bsed.nfa.Side) -> u64 needs { bsed.locale.C } {
+/// comes before. If `brief`, the shortest is as good.
+pub fn Auto.longest(mut a: Auto, n: bsed.nfa.Nfa, d: [u8], from: u64, end: u64, prev: bsed.nfa.Side, brief: bool) -> u64 needs { bsed.locale.C } {
     a.tidy()
     a.reach = from
     let s = a.start(n, prev)
     if s == DEAD { return NOWHERE }
     let last = NOWHERE
-    if s >= SURE && a.is_hit(s, if from < end { a.side_of(d[from]) } else { .Edge }) { last = from }
+    if s >= SURE && a.is_hit(s, if from < end { a.side_of(d[from]) } else { .Edge }) {
+        if brief { return from }
+        last = from
+    }
     let i = from
     while i < end {
-        let y = follow(a.table.view_of(), a.classes, d, mut i, end, mut s, mut last)
+        let y = follow(a.table.view_of(), a.classes, d, mut i, end, mut s, mut last, brief)
         if i >= end { break }
         if y == UNKNOWN {
             y = a.step(n, s, d[i])
@@ -539,7 +542,10 @@ pub fn Auto.longest(mut a: Auto, n: bsed.nfa.Nfa, d: [u8], from: u64, end: u64, 
         if y == STRANGE { return UNSURE }
         i += 1
         s = y
-        if y >= SURE && a.is_hit(y, if i < end { a.side_of(d[i]) } else { .Edge }) { last = i }
+        if y >= SURE && a.is_hit(y, if i < end { a.side_of(d[i]) } else { .Edge }) {
+            last = i
+            if brief { return i }
+        }
     }
     a.reach = i
     if s & LAST != 0 && (i == end || d[i].to_u32() == a.edge) { i } else { last }

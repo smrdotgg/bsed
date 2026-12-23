@@ -26,7 +26,15 @@ pub struct Facts {
     pub left: bsed.hunt.Near
     pub right: bsed.hunt.Near
     pub twins: Option<Twins>
+    /// Where each group starts and ends, if that's always as far from one end of the match.
+    pub ties: Vec<Tie>
+    /// That only holds for texts in ASCII.
+    pub is_narrow: bool
 }
+
+/// A place in a match: `off` bytes from its start or its end.
+@derive(Copy)
+pub struct Tie { pub by_end: bool, pub off: u64 }
 
 /// The pattern is `^\(x*\)y\1$`, so it matches where both halves of a text are the same.
 @derive(Copy)
@@ -44,7 +52,7 @@ pub struct Chars { pub bytes: [u64; 4], pub wide: bool }
 
 /// `starts` and `ends` say whether `^` and `$` mean the ends of a line.
 pub fn gather(p: bsed.syntax.Pattern, n: bsed.nfa.Nfa) -> Facts {
-    let f = Facts { literal: .None, need: .None, empty: false, at_start: false, at_end: false, first: [], last: .None, leader: .None, is_run: false, many: false, spot: .None, left: .Any, right: .Any, twins: .None }
+    let f = Facts { literal: .None, need: .None, empty: false, at_start: false, at_end: false, first: [], last: .None, leader: .None, is_run: false, many: false, spot: .None, left: .Any, right: .Any, twins: .None, ties: [], is_narrow: false }
     f.empty = passes(n)
     f.at_start = !leads(n, n.start)
     f.at_end = !comes(n)
@@ -63,6 +71,7 @@ pub fn gather(p: bsed.syntax.Pattern, n: bsed.nfa.Nfa) -> Facts {
     }
     if f.is_run { f.spot = f.leader } else { f.find_spot(p, x) }
     f.twins = twins_of(p)
+    f.tie(p)
     if !p.has_stray {
         let s = Search { best: [], odds: std.u64.MAX, run: [], plain: true }
         s.visit(p, p.root, true)
@@ -92,6 +101,62 @@ priv fn twins_of(p: bsed.syntax.Pattern) -> Option<Twins> {
     let newline: u8 = '\n'
     if (of.bytes[0] | 1u64 << newline) & of.bytes[1] != std.u64.MAX { return .None }
     .Some(Twins { between: kids[2].a.to_u8(), least, of })
+}
+
+/// Works out `ties`.
+priv fn Facts.tie(mut f: Facts, p: bsed.syntax.Pattern) {
+    if p.groups == 0 || p.has_back || p.has_stray { return }
+    // What there is outside of groups, and where groups have their edges in that.
+    let widths: Vec<Option<u64>> = []
+    let edges: Vec<u64> = Vec.filled(2 * p.groups.to_u64(), std.u64.MAX)
+    f.lay_out(p, p.root, mut widths, mut edges)
+    let ties: Vec<Tie> = []
+    for e in edges {
+        if e == std.u64.MAX { return }
+        let tie = if sum(widths[..e]) is .Some(n) { Tie { by_end: false, off: n } } else if sum(widths[e..]) is .Some(n) { Tie { by_end: true, off: n } } else { return }
+        ties.push(tie)
+    }
+    f.ties = ties
+}
+
+priv fn sum(widths: [Option<u64>]) -> Option<u64> {
+    let out: u64 = 0
+    for w in widths { out += w? }
+    .Some(out)
+}
+
+priv fn Facts.lay_out(mut f: Facts, p: bsed.syntax.Pattern, x: u32, mut widths: Vec<Option<u64>>, mut edges: Vec<u64>) {
+    let n = p.nodes[x.to_u64()]
+    match n.kind {
+        .Cat => for k in n.kids { f.lay_out(p, k, mut widths, mut edges) }
+        .Group => {
+            let g = 2 * (n.a.to_u64() - 1)
+            edges[g] = widths.len()
+            f.lay_out(p, n.kids[0], mut widths, mut edges)
+            edges[g + 1] = widths.len()
+        }
+        _ => widths.push(f.width_of(p, x))
+    }
+}
+
+/// How many bytes node `x` takes, if that's always the same.
+priv fn Facts.width_of(mut f: Facts, p: bsed.syntax.Pattern, x: u32) -> Option<u64> {
+    let n = p.nodes[x.to_u64()]
+    match n.kind {
+        .Empty | .Assert => .Some(0)
+        .Byte => .Some(1)
+        .Set => {
+            if p.sets[n.a.to_u64()].wide { f.is_narrow = true }
+            .Some(1)
+        }
+        .Repeat => if n.a == n.b { .Some(n.a.to_u64() * f.width_of(p, n.kids[0])?) } else { .None }
+        .Cat => {
+            let out: u64 = 0
+            for k in n.kids { out += f.width_of(p, k)? }
+            .Some(out)
+        }
+        _ => .None
+    }
 }
 
 /// Checks whether node `x` is a character with at most one condition on each side.

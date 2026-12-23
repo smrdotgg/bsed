@@ -31,7 +31,7 @@ pub fn Page.reserve(mut p: Page, n: u64) { if p.len + n + bsed.input.PAD > p.d.l
 pub fn Page.push(mut p: Page, d: [u8], from: u64, to: u64) requires from <= to && to <= d.len() {
     let n = to - from
     p.reserve(n)
-    if n <= STEP && from + STEP <= d.len() {
+    if n <= 8 && from + 8 <= d.len() { p.d.put_u64_le(p.len, std.bytes.load_u64_le(d, from)) } else if n <= STEP && from + STEP <= d.len() {
         let v = std.simd.u8x32.load_slice(d, from)
         let o = p.d.slice_mut(p.len, p.len + STEP)
         std.simd.u8x32.store_slice(v, mut o, 0)

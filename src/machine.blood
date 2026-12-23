@@ -114,7 +114,7 @@ priv enum When { Always, Line, Step, Last, Match, Range }
 /// A command: when it's for a line, and where to go on if it isn't. `gathers` is for an `N` that
 /// comes again until there are no more lines.
 @derive(Copy)
-priv struct Code { when: When, negated: bool, gathers: bool, name: u8, regex: u32, skip: u32, n: u64, by: u64 }
+priv struct Code { when: When, negated: bool, gathers: bool, name: u8, regex: u32, skip: u32, more: u32, n: u64, by: u64 }
 
 /// A part of the input, while it's where it was after so many moves.
 @derive(Copy)
@@ -140,7 +140,12 @@ priv fn is_loose(s: bsed.script.Script, codes: Vec<Code>) -> bool {
 
 priv fn code_of(s: bsed.script.Script, i: u64) -> Code {
     let c = s.commands[i]
-    let out = Code { when: .Always, negated: c.negated, gathers: false, name: c.name, regex: 0, skip: (i + 1).to_u32(), n: 0, by: 0 }
+    let out = Code { when: .Always, negated: c.negated, gathers: false, name: c.name, regex: 0, skip: (i + 1).to_u32(), more: c.target.to_u32(), n: 0, by: 0 }
+    if c.name == 's' {
+        // Its pattern, if a glance at the text can be enough.
+        out.more = s.edits[c.which].regex
+        if out.more != bsed.script.AGAIN && !s.regexes[out.more.to_u64()].has_gate() { out.more = bsed.script.AGAIN }
+    }
     if c.name == '{' { out.skip = c.target.to_u32() }
     match c.from {
         .Always => {}
@@ -814,18 +819,27 @@ priv fn Machine.read_later(mut m: Machine, which: u64) needs { std.os.Libc, bsed
 /// Whether the pattern space has a match for a pattern.
 priv fn Machine.has_match(mut m: Machine, which: u32) -> bool needs { bsed.locale.C } fails { bsed.fault.Fault } {
     let r = m.pick(which)?
-    if m.lacks(r) { return false }
-    let at = bsed.regex.Span { from: 0, to: 0 }
-    m.s.regexes[r].forget()
     let lo = m.space.lo(m.input)
-    m.s.regexes[r].search(m.space.buffer(m.input), lo, m.space.hi(m.input), lo, false, mut at)
+    let hi = m.space.hi(m.input)
+    if m.s.regexes[r].bars(m.space.buffer(m.input), lo, hi) || m.lacks(r) { return false }
+    m.s.regexes[r].matches(m.space.buffer(m.input), lo, hi)
 }
 
-/// Whether the current line has nothing that pattern `r` needs. Looking further ahead than the line
-/// tells that for the next ones as well.
-@inline
-priv fn Machine.lacks(mut m: Machine, r: u64) -> bool {
-    if !m.space.is_line() || m.touched || !m.s.regexes[r].has_need() { return false }
+/// Whether a glance is enough to tell that the pattern space has no match for an `s`.
+@inline(always)
+priv fn Machine.is_barred(mut m: Machine, which: u32) -> bool {
+    if which == bsed.script.AGAIN || !m.s.regexes[which.to_u64()].bars(m.space.buffer(m.input), m.space.lo(m.input), m.space.hi(m.input)) { return false }
+    m.last = which
+    true
+}
+
+/// Whether the current line has nothing that pattern `r` needs.
+@inline(always)
+priv fn Machine.lacks(mut m: Machine, r: u64) -> bool { m.space.is_line() && !m.touched && m.s.regexes[r].has_need() && m.lacks_need(r) }
+
+/// Looking further ahead than the line tells that for the next ones as well.
+@inline(never)
+priv fn Machine.lacks_need(mut m: Machine, r: u64) -> bool {
     let g = m.gaps[r]
     if g.moves != m.input.moves || g.from > m.input.lo || g.to < m.input.lo {
         g = Gap { moves: m.input.moves, from: m.input.lo, to: m.s.regexes[r].next_need(m.input.d.view_of(), m.input.lo, m.input.end) }
@@ -938,20 +952,20 @@ priv fn Machine.cycle(mut m: Machine) -> Outcome needs { std.os.Libc, std.sys.Pr
         }
         match name {
             '{' | '}' | ':' => {}
-            's' => m.substitute(i)?
+            's' => if !m.is_barred(c.more) { m.substitute(i)? }
             'p' => m.print_pattern(false)?
             'd' => return .Delete
             'b' => {
-                i = m.s.commands[i].target
+                i = c.more.to_u64()
                 continue
             }
             't' => if m.replaced {
                 m.replaced = false
-                i = m.s.commands[i].target
+                i = c.more.to_u64()
                 continue
             }
             'T' => if m.replaced { m.replaced = false } else {
-                i = m.s.commands[i].target
+                i = c.more.to_u64()
                 continue
             }
             'N' => {
@@ -1077,10 +1091,10 @@ priv fn Machine.edit(mut m: Machine, which: u64) -> bool needs { std.os.Libc, bs
     let groups = m.s.edits[which].groups
     if groups > m.s.regexes[r].groups && m.s.sources[r].bare && !m.o.posix { return fail m.wrong(bsed.parse.no_group(groups)) }
     m.s.sources[r].bare = false
-    if m.lacks(r) { return false }
-    if m.o.debug { m.trace_edit(r)? }
     let lo = m.space.lo(m.input)
     let end = m.space.hi(m.input)
+    if m.lacks(r) { return false }
+    if m.o.debug { m.trace_edit(r)? }
     let is_own = m.space.is_own()
     if is_own && m.swaps[which] is .Some(t) {
         // One byte takes the place of another.
