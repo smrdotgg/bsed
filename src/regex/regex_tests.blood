@@ -113,7 +113,8 @@ test "errors" {
         assert ere("(a", "") == "Unmatched ( or \\("
         assert ere("a{2,1}", "") == "Invalid content of \\{\\}"
         assert ere("[b-a]", "") == "Invalid range end"
-        assert bre("a**", "") == "Invalid preceding regular expression"
+        assert ere("{1}a", "") == "Invalid preceding regular expression"
+        assert bre("a**", "aa") == "0-2"
     }
 }
 

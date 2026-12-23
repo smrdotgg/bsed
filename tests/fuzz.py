@@ -362,8 +362,7 @@ def run(program, args, stdin, files, locale, where, most=0.5):
     for name in sorted(os.listdir(where)):
         with open(os.path.join(where, name), 'rb') as f:
             left[name] = f.read()
-    # Newer versions of GNU sed quote names in messages another way.
-    return p.returncode, p.stdout, p.stderr.replace(b'`', b"'"), left
+    return p.returncode, p.stdout, p.stderr, left
 
 
 def count_stray(r):
@@ -460,7 +459,7 @@ def main():
     o = p.parse_args()
     kinds = o.kind.split(',')
     rounds = max(1, -(-o.jobs // len(kinds)))
-    jobs = [(k, f'{o.seed}.{i}', o.seconds * o.jobs / (len(kinds) * rounds), o.gnu, os.path.abspath(o.ours), o.most) for i in range(rounds) for k in kinds]
+    jobs = [(k, f'{o.seed}.{i}', o.seconds * o.jobs / (len(kinds) * rounds), os.path.abspath(shutil.which(o.gnu)), os.path.abspath(o.ours), o.most) for i in range(rounds) for k in kinds]
     with multiprocessing.Pool(o.jobs) as pool:
         results = pool.map(work, jobs, chunksize=1)
     total = 0

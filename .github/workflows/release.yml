@@ -93,16 +93,20 @@ jobs:
       - run: tar -xzf bsed-*.tar.gz bsed
       - if: runner.os == 'Linux'
         run: sudo locale-gen en_US.UTF-8
-      - if: runner.os == 'macOS'
-        run: brew list gnu-sed >/dev/null 2>&1 || brew install gnu-sed
-      - name: What GNU sed 4.9 did
+      - name: Get GNU sed 4.10
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then tests/build-gnu.sh gnu-sed; else
+            brew list gnu-sed >/dev/null 2>&1 || brew install gnu-sed
+            ln -s "$(command -v gsed)" gnu-sed
+          fi
+          ./gnu-sed --version | head -1
+      - name: What GNU sed 4.10 did
         if: runner.os == 'Linux'
         run: tests/cases.py ./bsed
       - name: Random scripts against GNU sed
         run: |
-          gnu=$(command -v gsed || echo /usr/bin/sed)
-          tests/fuzz.py --ours ./bsed --gnu "$gnu" --seconds 30 --seed "$GITHUB_RUN_ID" --most 5 --allow 0.002
-          tests/cores.py ./bsed --gnu "$gnu" --seconds 60 --seed "$GITHUB_RUN_ID"
+          tests/fuzz.py --ours ./bsed --gnu ./gnu-sed --seconds 30 --seed "$GITHUB_RUN_ID" --most 5 --allow 0.002
+          tests/cores.py ./bsed --gnu ./gnu-sed --seconds 60 --seed "$GITHUB_RUN_ID"
 
   publish:
     needs: test

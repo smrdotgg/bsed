@@ -71,6 +71,7 @@ pub fn in_pattern(d: [u8], lists: bool) -> std.bytes.Bytes fails { Recursive } {
             i += 1
             continue
         }
+        if i + 3 == d.len() && d[i + 1] == 'c' && d[i + 2] == '\\' { return fail Recursive {} }
         let at = i + 1
         match read(d, mut at)? {
             .Some(c) => {

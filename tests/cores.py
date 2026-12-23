@@ -88,6 +88,7 @@ def main():
     p.add_argument('--most', type=int, default=10, help='differences to show')
     o = p.parse_args()
     r = random.Random(o.seed)
+    gnu = os.path.abspath(shutil.which(o.gnu))
     env = {'PATH': os.environ['PATH'], 'LC_ALL': 'C'}
     count = bad = 0
     end = time.monotonic() + o.seconds
@@ -101,7 +102,7 @@ def main():
             when = r.choice([1e9, time.time()])
             os.utime(os.path.join(where, name), (when, when))
             try:
-                for sed, most in (o.gnu, 5), (os.path.abspath(o.bsed), 30):
+                for sed, most in (gnu, 5), (os.path.abspath(o.bsed), 30):
                     done = subprocess.run(['sed'] + args, executable=sed, cwd=where, env=env, capture_output=True, timeout=most)
                     seen.append((done.returncode, done.stdout))
             except subprocess.TimeoutExpired:

@@ -32,6 +32,14 @@ pub fn Fault.io(before: str, name: [u8], after: str, e: std.os.Errno) -> Fault n
     Fault.about(before, name, "$after: ${bsed.locale.describe(e.code)}", PANIC)
 }
 
+pub fn Fault.renaming(old: [u8], new: [u8], e: std.os.Errno) -> Fault needs { bsed.locale.C } {
+    let names = std.bytes.Bytes.new()
+    names.push_bytes(old)
+    names.push_str(" to ")
+    names.push_bytes(new)
+    Fault.io("cannot rename ", names.view_of(), "", e)
+}
+
 pub fn Fault.with_usage(move f: Fault) -> Fault {
     f.usage = true
     f

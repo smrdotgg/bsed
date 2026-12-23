@@ -177,7 +177,7 @@ pub fn read(args: Vec<std.bytes.Bytes>) -> Line needs { std.os.Libc, std.sys.Env
     }
     let r = Reading {
         line: Line { task: .Edit, pieces: [], files: [], o, wrong: .None },
-        script: bsed.parse.Options { extended: false, posix: false, lenient: strict, sandbox: false, delim: '\n' }, count: 0,
+        script: bsed.parse.Options { extended: false, posix: false, strict, sandbox: false, delim: '\n' }, count: 0,
     }
     if try { r.read_all(args, strict)? } is .Err(f) { r.line.wrong = .Some(f) }
     r.line

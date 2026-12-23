@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs the command lines in cases.jsonl and compares what they do with what GNU sed 4.9 did.
+"""Runs the command lines in cases.jsonl and compares what they do with what GNU sed 4.10 did.
 
 usage: tests/cases.py BSED [--jobs N]
        tests/cases.py --record GNU_SED      writes down again what GNU sed does

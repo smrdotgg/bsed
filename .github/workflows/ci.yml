@@ -69,25 +69,26 @@ jobs:
       - run: chmod +x bsed
       - if: runner.os == 'Linux'
         run: sudo locale-gen en_US.UTF-8
-      - if: runner.os == 'macOS'
-        run: brew list gnu-sed >/dev/null 2>&1 || brew install gnu-sed
+      - name: Get GNU sed 4.10
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then tests/build-gnu.sh gnu-sed; else
+            brew list gnu-sed >/dev/null 2>&1 || brew install gnu-sed
+            ln -s "$(command -v gsed)" gnu-sed
+          fi
+          ./gnu-sed --version | head -1
       # Written down on Linux: messages and names of locales are other ones on a Mac.
-      - name: What GNU sed 4.9 did
+      - name: What GNU sed 4.10 did
         if: runner.os == 'Linux'
         run: tests/cases.py ./bsed
       # One stream of scripts per core, new ones every time.
       - name: Random scripts against GNU sed
         env:
           SECS: ${{ inputs.seconds || '90' }}
-        run: |
-          gnu=$(command -v gsed || echo /usr/bin/sed); "$gnu" --version | head -1
-          tests/fuzz.py --ours ./bsed --gnu "$gnu" --seconds "$SECS" --seed "$GITHUB_RUN_ID" --most 5 --allow 0.002
+        run: tests/fuzz.py --ours ./bsed --gnu ./gnu-sed --seconds "$SECS" --seed "$GITHUB_RUN_ID" --most 5 --allow 0.002
       - name: Large files on several threads against GNU sed
         env:
           SECS: ${{ inputs.seconds || '90' }}
-        run: |
-          gnu=$(command -v gsed || echo /usr/bin/sed)
-          tests/cores.py ./bsed --gnu "$gnu" --seconds "$SECS" --seed "$GITHUB_RUN_ID"
+        run: tests/cores.py ./bsed --gnu ./gnu-sed --seconds "$SECS" --seed "$GITHUB_RUN_ID"
       - name: Files that get shorter meanwhile
         run: |
           tests/shrink.py ./bsed --seconds 30
@@ -122,6 +123,6 @@ jobs:
           tests/gnu.sh ./bsed
       - run: sudo apt-get install -yq --no-install-recommends valgrind
       - name: GNU sed itself
-        run: tests/gnu.sh /usr/bin/sed || true
+        run: tests/build-gnu.sh gnu-sed && tests/gnu.sh ./gnu-sed || true
       - name: bsed with Valgrind
         run: tests/gnu.sh ./bsed-shared

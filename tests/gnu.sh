@@ -9,12 +9,17 @@
 #   CACHE  where to keep the download (build/gnu)
 #   JOBS   tests to run at once (one per core)
 #   LIMIT  seconds one test may take (120)
+#   VERSION  which release has the tests, 4.9 or 4.10 (4.10)
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 exe=$(realpath -- "$1"); shift
 [ -x "$exe" ] || { echo "$exe: not a program" >&2; exit 2; }
-version=4.9
-sum=6e226b732e1cd739464ad6862bd1a1aba42d7982922da7a53519631d24975181
+version=${VERSION:-4.10}
+case $version in
+    4.9) sum=6e226b732e1cd739464ad6862bd1a1aba42d7982922da7a53519631d24975181 ;;
+    4.10) sum=b8e72182b2ec96a3574e2998c47b7aaa64cc20ce000d8e9ac313cc07cecf28c7 ;;
+    *) echo "unknown version $version" >&2; exit 2 ;;
+esac
 cache=${CACHE:-$here/../build/gnu}
 mkdir -p "$cache"; cache=$(cd "$cache" && pwd)
 tar=$cache/sed-$version.tar.xz

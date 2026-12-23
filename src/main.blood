@@ -34,7 +34,13 @@ priv fn run(program: std.bytes.Bytes) -> u8 needs { std.os.Libc, std.tasks.Tasks
         .Version => return show(bsed.help.VERSION)?
         .Edit => {}
     }
-    let script = bsed.parse.read(line.pieces, std.mem.replace(mut line.wrong, .None), l)?
+    let odd: Vec<u8> = []
+    let read = try { bsed.parse.read(line.pieces, std.mem.replace(mut line.wrong, .None), l, mut odd)? }
+    for c in odd {
+        let one: [u8; 1] = [c]
+        bsed.fault.Fault.about("warning: using \"\\", one, "\" in the 's' command is not portable", 0).print(program.view_of())
+    }
+    let script = read?
     if line.o.in_place.is_some() && line.files.is_empty() { return fail bsed.fault.Fault.new("no input files", bsed.fault.PANIC) }
     let m = bsed.machine.Machine.new(move line.o, move script, line.files, l, program)
     m.run()?

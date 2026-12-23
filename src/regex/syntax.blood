@@ -305,7 +305,10 @@ priv fn Reader.piece(mut r: Reader) -> u32 needs { bsed.locale.C } fails { Bad }
             if e { return fail Bad { why: NOTHING_TO_REPEAT.clone() } }
             r.literal()
         }
-        .Brace => return fail Bad { why: NOTHING_TO_REPEAT.clone() }
+        .Brace => {
+            if e || r.o.posix { return fail Bad { why: NOTHING_TO_REPEAT.clone() } }
+            r.literal()
+        }
         .Close => {
             // POSIX leaves open what this means, and GNU `sed` only takes it as it is if asked to.
             if !r.o.posix { return fail Bad { why: "Unmatched ) or \\)" } }
@@ -341,7 +344,7 @@ priv fn Reader.piece(mut r: Reader) -> u32 needs { bsed.locale.C } fails { Bad }
     let made = x
     while r.token == .Star || r.token == .Plus || r.token == .Maybe || r.token == .Brace {
         made = r.repeat(made)?
-        if !e && (r.token == .Star || r.token == .Brace) { return fail Bad { why: NOTHING_TO_REPEAT.clone() } }
+        if !e && r.o.posix && (r.token == .Star || r.token == .Brace) { return fail Bad { why: NOTHING_TO_REPEAT.clone() } }
     }
     made
 }

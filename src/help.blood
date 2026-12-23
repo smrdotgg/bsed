@@ -2,7 +2,7 @@
 namespace bsed.help
 
 /// Scripts look for GNU `sed` in this, and take the last word for its version.
-pub const VERSION: str = "bsed 0.1.0 (compatible with GNU sed) 4.9\n"
+pub const VERSION: str = "bsed 0.1.0 (compatible with GNU sed) 4.10\n"
 
 /// How to use the program.
 pub fn usage(program: str) -> str { "Usage: $program [OPTION]... {script-only-if-no-other-script} [input-file]...\n$BODY" }
@@ -28,7 +28,7 @@ Input and output:
       --follow-symlinks      with -i, edit the file that a link leads to
   -s, --separate             count lines anew for each file
   -z, --null-data            end lines with NUL instead of newline
-  -l, --line-length=N        break lines at N characters for the `l' command
+  -l, --line-length=N        break lines at N characters for the 'l' command
   -u, --unbuffered           read no more than needed, and print each line at once
   -b, --binary               do nothing; for scripts that also run on Windows
 

@@ -332,8 +332,9 @@ priv fn Machine.open_next(mut m: Machine) -> bool needs { std.os.Libc, std.sys.R
 }
 
 priv fn Machine.unreadable(m: Machine, e: std.os.Errno) -> bsed.fault.Fault needs { bsed.locale.C } {
-    let name = m.input.open_name()
-    bsed.fault.Fault.io("read error on ", if m.input.raw == 0 { "stdin" } else { name }, "", e)
+    let name: [u8] = if m.input.raw == 0 { "stdin" } else { m.input.open_name() }
+    if e.code == 0 { return bsed.fault.Fault.about("read error on ", name, "", bsed.fault.PANIC) }
+    bsed.fault.Fault.io("read error on ", name, "", e)
 }
 
 /// Whether there is another line, in this file if each is for itself.
@@ -547,14 +548,17 @@ priv fn Machine.finish_file(mut m: Machine) needs { std.os.Libc, bsed.locale.C }
         let backup = backup_name(target, suffix.view_of())
         if !std.bytes.eq(backup.view_of(), target) && try { std.os.rename_bytes(target, backup.view_of())? } is .Err(e) {
             std.os.unlink_bytes_quiet(d.temporary.view_of())
-            return fail bsed.fault.Fault.io("cannot rename ", target, "", e)
+            return fail bsed.fault.Fault.renaming(target, backup.view_of(), e)
         }
     }
     if try { std.os.rename_bytes(d.temporary.view_of(), target)? } is .Err(e) {
         std.os.unlink_bytes_quiet(d.temporary.view_of())
-        return fail bsed.fault.Fault.io("cannot rename ", d.temporary.view_of(), "", e)
+        return fail bsed.fault.Fault.renaming(d.temporary.view_of(), target, e)
     }
 }
+
+/// What `q` and `Q` say.
+priv fn exit_code(c: bsed.script.Command) -> u8 { (std.num.min(c.number ?? 0, 0x7FFFFFFF) & 255).to_u8() }
 
 /// The part of a path up to the last slash.
 priv fn folder(path: [u8]) -> u64 {
@@ -865,9 +869,9 @@ priv fn Machine.in_range(mut m: Machine, i: u64) -> bool needs { std.os.Libc, st
     } else if !m.starts(i)? { return false }
     let end: u64 = match to {
         .Line { n: x } => x
-        .More { n: x } => n + x
+        .More { n: x } => n.saturating_add(x)
         .Step { first, by } => if n >= first && (n - first) % by == 0 { n } else { NOWHERE }
-        .Multiple { n: x } => if x == 0 { n } else { n + x - n % x }
+        .Multiple { n: x } => if x == 0 { n } else { n.saturating_add(x) - n % x }
         .Last => if m.has_more()? { NOWHERE } else { n }
         .Match { which: _ } => NOWHERE
         .Nowhere => n
@@ -955,8 +959,8 @@ priv fn Machine.cycle(mut m: Machine) -> Outcome needs { std.os.Libc, std.sys.Pr
             'R' => m.read_later(m.s.commands[i].which)?
             'w' => m.write_pattern(m.s.commands[i].which, false)?
             'W' => m.write_pattern(m.s.commands[i].which, true)?
-            'q' => return .Quit { code: ((m.s.commands[i].number ?? 0) & 255).to_u8(), print: true }
-            'Q' => return .Quit { code: ((m.s.commands[i].number ?? 0) & 255).to_u8(), print: false }
+            'q' => return .Quit { code: exit_code(m.s.commands[i]), print: true }
+            'Q' => return .Quit { code: exit_code(m.s.commands[i]), print: false }
             'e' => m.execute(i)?
             'F' => {
                 let t = std.bytes.Bytes.new()

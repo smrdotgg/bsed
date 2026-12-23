@@ -20,6 +20,8 @@ pub struct Input {
     /// The open file, or -1. `ended` once it has no more.
     pub raw: i32
     ended: bool
+    /// Looking ahead went wrong, which is yet to be told.
+    broken: bool
     /// Nothing of it has been read.
     fresh: bool
     /// The file that the current line is from, counting from 1.
@@ -60,7 +62,7 @@ pub fn Input.new(files: Vec<std.bytes.Bytes>, separate: bool, delim: u8, careful
     let all = files.clone()
     if all.is_empty() { all.push(std.bytes.Bytes.from_vec(std.bytes.of_str("-"))) }
     Input {
-        files: move all, next: 0, separate, delim, careful, raw: -1, ended: true, fresh: true, source: 0,
+        files: move all, next: 0, separate, delim, careful, raw: -1, ended: true, broken: false, fresh: true, source: 0,
         d: std.bytes.Bytes.zeroed(TASTE + 1 + PAD), at: 0, end: 0, line: 0, lo: 0, hi: 0, whole: true, moves: 0, near: FAR, ends: 0, shares: false, place: 0, stop: 0,
     }
 }
@@ -234,7 +236,11 @@ priv fn Input.take_slowly(mut r: Input, join: bool) -> bool needs { std.os.Libc 
             break
         }
         if r.ended {
-            if r.at == r.end { return false }
+            if r.at == r.end {
+                if !r.broken { return false }
+                r.broken = false
+                return fail std.os.Errno { code: 0 }
+            }
             if !join { r.lo = r.at }
             r.hi = r.end
             r.d.set(r.end, r.delim)
@@ -260,6 +266,9 @@ pub fn Input.whole_lines(mut r: Input, mind_last: bool) -> u64 needs { std.os.Li
             let end = r.at + i + 1
             if !mind_last || end < r.end { return end }
             if std.bytes.rfind_byte(r.d.view_range(r.at, r.at + i), r.delim) is .Some(j) { return r.at + j + 1 }
+            if r.ended { return r.at }
+            r.look_ahead(r.at)?
+            continue
         }
         if r.ended { return r.at }
         r.fill(r.at)?
@@ -341,8 +350,19 @@ pub fn Input.gather(mut r: Input) {
 /// Whether the open file has more. With `keep`, the current line has to stay where it is.
 @inline
 pub fn Input.has_more(mut r: Input, keep: bool) -> bool needs { std.os.Libc } fails { std.os.Errno } {
-    while r.at == r.end && !r.ended { r.fill(if keep { r.lo } else { r.at })? }
+    while r.at == r.end && !r.ended { r.look_ahead(if keep { r.lo } else { r.at })? }
     r.at < r.end
+}
+
+/// Reads more to find out whether there is any. Like GNU `sed`, this takes a file that can't be read
+/// any further for one that ends there, and with `-s` complains when it's time for the next line.
+priv fn Input.look_ahead(mut r: Input, keep: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let first = r.fresh
+    if try { r.fill(keep)? } is .Err(e) {
+        if first || r.shares { return fail e }
+        r.ended = true
+        r.broken = r.separate
+    }
 }
 
 /// Leaves standard input where the script stopped reading it.
