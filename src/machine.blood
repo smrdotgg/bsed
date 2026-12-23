@@ -235,8 +235,8 @@ priv fn Machine.run_all(mut m: Machine) -> u8 needs { std.os.Libc, std.tasks.Tas
         while outcome is .Again {
             outcome = m.cycle()?
             m.finish_cycle(outcome)?
-            if outcome is .Again && m.loose && m.shared != m.input.next && m.is_clean(true) {
-                // Others can help from here on.
+            if outcome is .Again && m.loose && m.shared != m.input.next && m.input.source == m.input.next && m.is_clean(true) {
+                // Others can help from here on, unless the line is still from the file before.
                 m.input.untake()
                 break
             }

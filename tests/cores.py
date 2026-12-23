@@ -33,7 +33,7 @@ WHOLE = [
 ]
 
 # These have gone wrong before.
-KNOWN = [('/^$/,${/a/d\n}', 'prose'), ('1,${/a/d;s/1/one/g\n}', 'prose')] + [(s, f) for s in WHOLE[:4] for f in ('prose', 'numbers', 'blank')]
+KNOWN = [('/^$/,${/a/d\n}', 'prose'), ('1,${/a/d;s/1/one/g\n}', 'prose')] + [(s, f) for s in WHOLE[:4] for f in ('prose', 'numbers', 'blank')] + [('$!N;$!D', 'long'), ('$!N;P;D', 'numbers')]
 
 
 def make(r, where):
@@ -110,7 +110,7 @@ def main():
         known = list(KNOWN)
         while time.monotonic() < end or known:
             script, name = known.pop() if known else ranges(r) if r.random() < .5 else steps(r, names)
-            args = r.choice([[], [], ['-n'], ['-s'], ['-z']] if count >= len(KNOWN) else [[]]) + [script] + [name] * r.choice([1, 1, 2])
+            args = r.choice([[], [], ['-n'], ['-s'], ['-z']] if count >= len(KNOWN) else [[]]) + [script] + [name] * (r.choice([1, 1, 2]) if count >= len(KNOWN) else 2 if script[:2] == '$!' else 1)
             seen = []
             # bsed looks right at files that nobody has touched for a while, and reads others.
             when = r.choice([1e9, time.time()])
