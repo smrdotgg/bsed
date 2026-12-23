@@ -7,7 +7,7 @@ pub const VERSION: str = "bsed 0.1.0 (compatible with GNU sed) 4.10\n"
 /// How to use the program.
 pub fn usage(program: str) -> str { "Usage: $program [OPTION]... {script-only-if-no-other-script} [input-file]...\n$BODY" }
 
-pub fn text(program: str) -> str { "${usage(program)}$END" }
+pub fn text(program: str) -> str { "${usage(program)}$END\n" }
 
 const BODY: str = """
 
@@ -38,6 +38,7 @@ Input and output:
 
 """
 
+/// GNU's tests want a line that starts with the first word.
 const END: str = """
-E-mail isn't needed to report a bug: https://github.com/smrdotgg/bsed/issues
+E-mail isn't needed to report bugs: use https://github.com/smrdotgg/bsed/issues
 """
