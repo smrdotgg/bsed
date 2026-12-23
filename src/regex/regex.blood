@@ -361,7 +361,7 @@ priv fn Regex.search_near(mut r: Regex, d: [u8], lo: u64, hi: u64, from: u64, ta
         r.text.prepare(r.n, r.l, r.wordy, false, false, 256)
         if !r.wordy || r.l.encoding != .Utf8 {
             r.short = if r.at_start && !r.n.multiline { .Head } else if r.at_end && !r.n.multiline { .Tail } else { .Here }
-            if r.short == .Tail { r.tail.prepare(r.n, r.l, r.wordy, true, false, 256) }
+            if r.short == .Tail && !r.tail.ready { r.tail.prepare(r.n, r.l, r.wordy, true, false, 256) }
         }
     }
     if r.at_start && !r.n.multiline {

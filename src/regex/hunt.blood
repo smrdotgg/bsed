@@ -13,6 +13,8 @@ pub const FRESH: Cursor = Cursor { base: FAR, mask: 0 }
 
 /// How many bytes are looked at together.
 const STRIDE: u64 = 32
+/// And in one step where there's probably nothing.
+const STEP: u64 = 4 * STRIDE
 
 /// How often a byte turns up in a thousand, roughly, in prose, code and logs.
 pub fn share(b: u8) -> u64 {
@@ -110,20 +112,33 @@ pub fn Needle.next(n: Needle, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64
             mask &= mask - 1
         }
         base += STRIDE
-        // Most blocks have nothing.
-        while base + 2 * STRIDE + m <= d.len() && base <= last {
-            // These are 0 where both bytes are right.
-            let x = (std.simd.u8x32.load_slice(d, base + k1) ^ a) | (std.simd.u8x32.load_slice(d, base + k2) ^ b)
-            let y = (std.simd.u8x32.load_slice(d, base + STRIDE + k1) ^ a) | (std.simd.u8x32.load_slice(d, base + STRIDE + k2) ^ b)
-            if (std.simd.u8x32.min(x, y) == zero).any() {
-                mask = (x == zero).bitmask()
-                if mask == 0 {
-                    base += STRIDE
-                    mask = (y == zero).bitmask()
+        // Most blocks have nothing. The compiler knows how long these two are, so it doesn't check again
+        // for every step.
+        if base <= last && base + STEP + m <= d.len() {
+            let span = std.num.min(d.len() - m, last + STEP) - base
+            let one = d[base + k1..base + k1 + span]
+            let two = d[base + k2..base + k2 + span]
+            if one.len() >= STEP && two.len() == one.len() {
+                let end = one.len() - STEP
+                let j: u64 = 0
+                while j <= end {
+                    // These are 0 where both bytes are right.
+                    let v0 = (std.simd.u8x32.load(one, j) ^ a) | (std.simd.u8x32.load(two, j) ^ b)
+                    let v1 = (std.simd.u8x32.load(one, j + STRIDE) ^ a) | (std.simd.u8x32.load(two, j + STRIDE) ^ b)
+                    let v2 = (std.simd.u8x32.load(one, j + 2 * STRIDE) ^ a) | (std.simd.u8x32.load(two, j + 2 * STRIDE) ^ b)
+                    let v3 = (std.simd.u8x32.load(one, j + 3 * STRIDE) ^ a) | (std.simd.u8x32.load(two, j + 3 * STRIDE) ^ b)
+                    if (std.simd.u8x32.min(std.simd.u8x32.min(v0, v1), std.simd.u8x32.min(v2, v3)) == zero).any() {
+                        for v in [v0, v1, v2, v3] {
+                            mask = (v == zero).bitmask()
+                            if mask != 0 { break }
+                            base += STRIDE
+                        }
+                        break
+                    }
+                    j += STEP
                 }
-                break
+                base += j
             }
-            base += 2 * STRIDE
         }
         if mask != 0 { continue }
         if base > last { return to }
