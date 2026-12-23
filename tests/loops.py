@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Runs searches that have a loop of their own, over many bytes at once, and compares with GNU sed.
+
+    tests/loops.py BSED [--gnu PATH] [--seconds N] [--seed N] [--most N]
+
+The inputs are made of few different characters, so that there are many matches and near matches, and are
+around the sizes where a loop starts, ends, or leaves the rest to others. Exits with 1 if anything differs.
+"""
+import argparse, os, random, shlex, shutil, subprocess, sys, tempfile, time
+
+SIZES = [5, 10, 40, 63, 64, 65, 127, 128, 129, 300, 1000, 5000, 40000, 300000, 1500000]
+UTF8 = 'en_US.UTF-8' if sys.platform == 'darwin' else 'C.UTF-8'
+
+
+def quoted(text):
+    return ''.join('\\' + c if c in '.*[\\/' else c for c in text)
+
+
+def text_in(r, units, size):
+    """Lines from `units` until there are `size` characters. The last one may have no end."""
+    lines, got = [], 0
+    while got < size:
+        lines.append(r.choice(units))
+        got += len(lines[-1]) + 1
+    return '\n'.join(lines) + r.choice(['\n', '\n', ''])
+
+
+def finds(r):
+    """Lines with a text in them, and the text for another that is just as long."""
+    few = r.choice(['ab', 'abc ', 'ab \t.', 'aA0', 'xyzé ', 'aaab'])
+    word = lambda n: ''.join(r.choice(few) for _ in range(n))
+    line = r.choice([0, 1, 3, 20, 60, 64, 150, 3000])
+    text = word(r.choice([1, 2, 3, 5, 8, 9, 16, 31, 32, 33, 40]))
+    often = r.choice([0, .1, .5, .95])
+    units = [word(r.randint(0, 2 * line + 1)) + (text if r.random() < often else '') + word(r.randint(0, line)) for _ in range(40)]
+    if r.random() < .3:
+        text = text[:r.randint(1, len(text))]
+    t, same = quoted(text), ''.join(r.choice(few.replace('.', '-')) for _ in text)
+    return units, r.choice([
+        [f'/{t}/d'], ['-n', f'/{t}/p'], [f'/{t}/!d'], ['-n', f'/{t}/!p'], [f's/{t}/{same}/g'], [f's/{t}/{same}/g;/{quoted(text[0])}/d'],
+        [f'/{t}/d;s/a/bb/'], [f'2,$s/{t}/{same}/g'], ['-n', f'/{t}/!s/a/b/gp'], ['-z', f'/{t}/d'],
+    ])
+
+
+def edges(r):
+    """What a line starts with, ends with, or is all of."""
+    few = r.choice([' ab', ' \t', 'a \t', '#a ', '\ra', 'xyz é ', '  \n', 'a\0 '])
+    word = lambda n: ''.join(r.choice(few) for _ in range(n))
+    run = lambda: r.choice([' ', '\t', 'a', '#', '\r']) * r.choice([0, 0, 0, 1, 2, 63, 64, 65, 200])
+    line = r.choice([0, 1, 2, 5, 30, 64, 130, 1000])
+    units = [r.choice([run(), '']) + word(r.randint(0, line)) + r.choice([run(), '']) for _ in range(40)] + [run(), ''] * r.choice([0, 0, 5, 40])
+    x = r.choice(['[ \t]', '[[:space:]]', ' ', 'a', '[ab]', '[^a]', '#', '\\r', '[[:alpha:]]', '[^[:space:]]', '.', '[a-c ]', 'é', '[é ]'])
+    some = lambda: x + x + '*' if r.random() < .1 else x + r.choice(['*', '*', '*', '\\+', ''])
+    p = r.choice([f'^{some()}', f'{some()}$', f'^{some()}$', '^$', '^', '$'])
+    new = ''.join(r.choice('XY- ') for _ in range(r.choice([0, 0, 0, 1, 4, 31, 32, 33])))
+    how = r.choice(['', '', '', 'g', '2'])
+    return units, r.choice([
+        [f's/{p}/{new}/{how}'], [f's/{p}/{new}/{how}'], [f'/{p}/d'], ['-n', f'/{p}/p'], [f'/{p}/!d'], ['-n', f'/{p}/!p'], [f's/{p}/{new}/{how};/{r.choice(["^$", p])}/d'],
+        [f'/a/s/{p}/{new}/'], [f'/{p}/s/a/{new}/g'], ['-z', f's/{p}/{new}/'], ['-n', f's/{p}/{new}/p'], [f'/{p}/{{s/a/b/;d\n}}'],
+    ])
+
+
+def cases(r):
+    """A text in either case, as a flag has it or in brackets."""
+    few = r.choice(['abAB', 'aA ', 'thTH e', 'kKsS', 'xX1@`[{', 'éÉeE', 'zZ-_'])
+    word = lambda n: ''.join(r.choice(few) for _ in range(n))
+    line = r.choice([0, 3, 20, 60, 150])
+    text = word(r.choice([1, 1, 2, 3, 4, 7, 8, 9, 12, 17, 33, 40]))
+    turned = lambda: ''.join(r.choice([c.upper(), c.lower()]) for c in text)
+    units = [word(r.randint(0, 2 * line)) + (turned() if r.random() < .3 else '') + word(r.randint(0, line)) for _ in range(40)]
+    t = quoted(text)
+    both = ''.join(f'[{c.lower()}{c.upper()}]' if c.isascii() and c.isalpha() and r.random() < .6 else quoted(c) for c in text)
+    new, how = r.choice(['', 'x', 'XYZ', '<&>', '-' * len(text), 'y' * 33]), r.choice(['', 'g', 'g', '2'])
+    return units, r.choice([
+        [f's/{t}/{new}/I{how}'], [f'/{t}/Id'], ['-n', f'/{t}/Ip'], ['-n', f'/{t}/I!p'], [f's/{both}/{new}/{how}'], [f'/{both}/d'], ['-E', f's/{t}+x?/{new}/I{how}'],
+        ['-n', f'/x*{t}/Ip'], [f's/a.*{t}/{new}/I'], [f'/{t}/I,/{quoted(text[0])}/Id'], ['-n', f'h;s/{t}/{new}/Ip'],
+    ])
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('bsed')
+    p.add_argument('--gnu', default=shutil.which('gsed') or shutil.which('sed'))
+    p.add_argument('--seconds', type=float, default=20)
+    p.add_argument('--seed', default=str(int(time.time())))
+    p.add_argument('--most', type=int, default=10, help='differences to show')
+    o = p.parse_args()
+    r = random.Random(o.seed)
+    seds = [os.path.abspath(shutil.which(o.gnu)), os.path.abspath(o.bsed)]
+    count = bad = 0
+    end = time.monotonic() + o.seconds
+    with tempfile.TemporaryDirectory(prefix='bsed-loops-') as where:
+        path = os.path.join(where, 'in')
+        while time.monotonic() < end:
+            units, args = r.choice([finds, edges, cases])(r)
+            size = r.choice(SIZES)
+            text = text_in(r, units, size)
+            with open(path, 'w', newline='', encoding='utf-8') as f:
+                f.write(text)
+            # bsed looks right at files that nobody has touched for a while, and reads others.
+            when = r.choice([1e9, time.time()])
+            os.utime(path, (when, when))
+            env = {'PATH': os.environ['PATH'], 'LC_ALL': r.choice(['C', UTF8]), 'BLOOD_THREADS': r.choice(['1', '4'])}
+            seen = []
+            for sed in seds:
+                done = subprocess.run(['sed'] + args + ['in'], executable=sed, cwd=where, env=env, capture_output=True)
+                seen.append((done.returncode, done.stdout))
+            count += 1
+            if seen[0] != seen[1]:
+                bad += 1
+                if bad <= o.most:
+                    print(f'differs: LC_ALL={env["LC_ALL"]} sed {shlex.join(args)}\n  {size} bytes with lines like {units[0][:60]!r}, {units[1][:60]!r}\n'
+                          f'  GNU: {seen[0][0]}, {len(seen[0][1])} bytes; bsed: {seen[1][0]}, {len(seen[1][1])} bytes')
+    print(f'{count} searches with seed {o.seed}, {bad} differ')
+    sys.exit(bad > 0)
+
+
+if __name__ == '__main__':
+    main()

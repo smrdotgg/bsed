@@ -141,11 +141,16 @@ def main():
                 for sed, most in (gnu, 5), (os.path.abspath(o.bsed), 30):
                     done = subprocess.run(['sed'] + args, executable=sed, cwd=where, env=env, capture_output=True, timeout=most)
                     seen.append((done.returncode, done.stdout))
+                    if done.returncode == 4 and len(seen) == 1:
+                        break
             except subprocess.TimeoutExpired:
                 # Some scripts have no end, or take forever on the longest line.
                 if not seen:
                     continue
                 seen.append(None)
+            if len(seen) == 1:
+                # Its text has got larger than GNU sed can search.
+                continue
             count += 1
             if seen[0] != seen[1]:
                 bad += 1

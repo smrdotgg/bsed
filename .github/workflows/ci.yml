@@ -89,6 +89,10 @@ jobs:
         env:
           SECS: ${{ inputs.seconds || '90' }}
         run: tests/cores.py ./bsed --gnu ./gnu-sed --seconds "$SECS" --seed "$GITHUB_RUN_ID"
+      - name: Searches of many bytes at once against GNU sed
+        env:
+          SECS: ${{ inputs.seconds || '90' }}
+        run: tests/loops.py ./bsed --gnu ./gnu-sed --seconds "$SECS" --seed "$GITHUB_RUN_ID"
       - name: Files that get shorter meanwhile
         run: |
           tests/shrink.py ./bsed --seconds 30
