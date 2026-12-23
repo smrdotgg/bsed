@@ -586,6 +586,7 @@ priv fn Machine.may_need_help(m: Machine) -> bool { m.shared != m.input.next && 
 /// others takes longer than one needs for a file of a few MB with a simple script. So one does the
 /// first few rounds, and its time tells.
 priv fn Machine.find_help(mut m: Machine) -> u64 needs { std.os.Libc } {
+    if m.input.is_short() { return 0 }
     let now = std.perf.now_ns()
     let t = m.trial
     let used = m.input.used()

@@ -277,7 +277,7 @@ pub fn Needle.replace(x: Needle, words: simd<u8, 32>, n: u64, every: bool, delim
 priv fn Needle.replace_as(x: Needle, loose: bool, words: simd<u8, 32>, n: u64, every: bool, delim: u8, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) -> u64 {
     let m = x.text.len()
     if d.len() < STRIDE + m { return from }
-    out.reserve(LOT)
+    out.reserve(std.num.min(LOT, 2 * (to - from) + 8 * STRIDE))
     let base = out.len
     let room = out.d.len() - base
     let o = out.d.slice_mut(base, base + room)

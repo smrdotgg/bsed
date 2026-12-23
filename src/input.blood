@@ -121,6 +121,10 @@ pub fn Input.begin_at(mut r: Input, raw: i32, from: u64, stop: u64) {
 /// The offset in the file of what comes next, if this is one of several.
 pub fn Input.offset(r: Input) -> u64 { r.place - std.num.min(r.end - r.at, r.place) }
 
+/// Whether what has been read is all there is, or nothing has been read yet. Most files are that short.
+@inline
+pub fn Input.is_short(r: Input) -> bool { r.got < TASTE }
+
 /// How much of the open file has been made into lines.
 pub fn Input.used(r: Input) -> u64 { r.got - std.num.min(r.end - r.at, r.got) }
 
@@ -194,9 +198,9 @@ priv fn Input.fill(mut r: Input, keep: u64) needs { std.os.Libc } fails { std.os
         size = r.d.len() - PAD
         r.moves += 1
     }
+    if r.most == TASTE && !r.is_short() { r.most = if bsed.posix.place(r.raw).is_some() { BITE } else { CHUNK } }
     let most = if r.careful && bsed.posix.place(r.raw).is_none() { 1 } else { std.num.min(size - r.end - 1, r.most) }
     r.fresh = false
-    if r.most == TASTE { r.most = if bsed.posix.place(r.raw).is_some() { BITE } else { CHUNK } }
     let n: u64 = 0
     if r.shares {
         // This wouldn't be worth it.
