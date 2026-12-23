@@ -66,6 +66,8 @@ priv struct Planner {
     is_free: bool
     /// Stages after this one couldn't tell lines apart.
     broken: bool
+    /// Nobody keeps track of some range, which is fine if it never matters again.
+    slips: bool
     /// The pattern used last, if that is clear.
     last: u32
     /// The only command that prints.
@@ -131,7 +133,7 @@ priv fn Planner.leave(mut p: Planner, s: bsed.script.Script, ranges: Vec<bsed.sc
 
 /// Finds out what to do from line `line` on.
 pub fn make(s: bsed.script.Script, t: bsed.flow.Tools, ranges: Vec<bsed.script.Range>, quiet: bool, delim: u8, line: u64) -> Plan {
-    let p = Planner { line, until: FOREVER, quiet, minds_last: false, is_free: true, broken: false, last: bsed.script.AGAIN, printer: FOREVER, holds_nothing: true, left: Vec.filled(s.commands.len(), false), triggers: [] }
+    let p = Planner { line, until: FOREVER, quiet, minds_last: false, is_free: true, broken: false, slips: false, last: bsed.script.AGAIN, printer: FOREVER, holds_nothing: true, left: Vec.filled(s.commands.len(), false), triggers: [] }
     p.leave(s, ranges)
     let printers: u64 = 0
     for i in 0..s.commands.len() {
@@ -151,6 +153,7 @@ pub fn make(s: bsed.script.Script, t: bsed.flow.Tools, ranges: Vec<bsed.script.R
             .None => good = false
         }
     }
+    if p.slips && p.until != FOREVER { good = false }
     let triggers = p.triggers.clone()
     Plan { good, stages: if good { move stages } else { [] }, until: p.until, minds_last: p.minds_last, is_free: p.is_free && triggers.is_empty(), triggers: move triggers }
 }
@@ -166,8 +169,18 @@ priv fn Planner.is_over(mut p: Planner, s: bsed.script.Script, ranges: Vec<bsed.
             _ => false
         }
         if !quiet && p.sees(s, ranges, i) != .No { return false }
+        if has_state(c) { p.slips = true }
     }
     true
+}
+
+/// Whether a command is for a range that depends on more than numbers of lines.
+priv fn has_state(c: bsed.script.Command) -> bool {
+    match c.to {
+        .Nowhere => false
+        .Line { n: _ } | .Last => match c.from { .Line { n: _ } | .Last => false, _ => true }
+        _ => true
+    }
 }
 
 /// What the address of a command says about the lines from here to `until`.
@@ -199,13 +212,13 @@ priv fn Planner.look(mut p: Planner, c: bsed.script.Command, r: bsed.script.Rang
         .Last => return .No
         .Step { first, by } => {
             if n < first { return p.till(first - 1, .No) }
-            return if by == 1 { .Yes } else { .Unclear }
+            return if by == 1 && c.to is .Nowhere { .Yes } else { .Unclear }
         }
         .Match { which: _ } => {
             match c.to {
                 .Nowhere | .Last | .Match { which: _ } => return .Ask
                 // From there on, it's only ever the line that matches.
-                .Line { n: x } => return if n > x && r.phase == .Idle { .Ask } else { p.till(x, .Unclear) }
+                .Line { n: x } => return if n > x && r.phase == .Idle { .Ask } else { p.till(std.num.max(n, x), .Unclear) }
                 _ => return .Unclear
             }
         }
@@ -302,6 +315,8 @@ priv fn Planner.visit(mut p: Planner, s: bsed.script.Script, t: bsed.flow.Tools,
                     continue
                 }
                 if p.quiet && p.printer > i && p.printer < c.target {
+                    // The other lines go on after the block.
+                    if !p.is_over(s, ranges, c.target) { return .None }
                     g.act = .Keep
                     out.push(move g)
                     i += 1
@@ -309,7 +324,8 @@ priv fn Planner.visit(mut p: Planner, s: bsed.script.Script, t: bsed.flow.Tools,
                 }
                 let _ = p.visit(s, t, ranges, delim, i + 1, c.target, mut g.inner)?
                 if p.last != guard || g.is_range { p.last = bsed.script.AGAIN }
-                if !g.inner.is_empty() { out.push(move g) }
+                // Someone has to notice where a range ends.
+                if !g.inner.is_empty() || g.is_range { out.push(move g) }
                 i = c.target
                 continue
             }
@@ -321,6 +337,7 @@ priv fn Planner.visit(mut p: Planner, s: bsed.script.Script, t: bsed.flow.Tools,
                     continue
                 }
                 if p.quiet && p.printer > i && p.printer < c.target {
+                    if !p.is_over(s, ranges, c.target) { return .None }
                     g.act = .Cut
                     out.push(move g)
                     i += 1
@@ -329,7 +346,8 @@ priv fn Planner.visit(mut p: Planner, s: bsed.script.Script, t: bsed.flow.Tools,
                 g.negated = !g.negated
                 let _ = p.visit(s, t, ranges, delim, i + 1, c.target, mut g.inner)?
                 if p.last != guard || g.is_range { p.last = bsed.script.AGAIN }
-                if !g.inner.is_empty() { out.push(move g) }
+                // Someone has to notice where a range ends.
+                if !g.inner.is_empty() || g.is_range { out.push(move g) }
                 i = c.target
                 continue
             }

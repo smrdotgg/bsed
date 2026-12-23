@@ -1,0 +1,115 @@
+name: Release
+
+# A tag like v1.2.3 becomes a release once its binaries pass the tests. Run by hand, it only builds
+# and tests.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # "Baseline" ones run on older processors: without AVX2, or without Armv8.2 dot products.
+          - { name: linux-x64, os: ubuntu-24.04 }
+          - { name: linux-x64-baseline, os: ubuntu-24.04, cpu: x86-64-v2 }
+          - { name: linux-arm64, os: ubuntu-24.04-arm }
+          - { name: linux-arm64-baseline, os: ubuntu-24.04-arm, cpu: generic }
+          - { name: macos-arm64, os: macos-15 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - name: The tag matches the version
+        if: github.ref_type == 'tag'
+        run: |
+          grep -q "version: \"${GITHUB_REF_NAME#v}\"" package.blood
+          grep -q "\"bsed ${GITHUB_REF_NAME#v} (" src/help.blood
+      - env:
+          CPU: ${{ matrix.cpu }}
+        run: |
+          if [ -n "$CPU" ]; then export BLOOD_CPU=$CPU; fi
+          blood build --release -o bsed
+      - name: Runs with glibc 2.34
+        if: runner.os == 'Linux'
+        run: |
+          newest=$(objdump -T bsed | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1); echo "$newest"
+          [ "$(printf '%s\n' "$newest" GLIBC_2.34 | sort -V | tail -1)" = GLIBC_2.34 ]
+          docker run --rm -v "$PWD:/b" rockylinux:9 sh -c 'ldd --version | head -1; [ "$(echo cat | /b/bsed s/c/b/)" = bat ]'
+      - run: tar -czf "bsed-${{ matrix.name }}.tar.gz" bsed LICENSE
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bsed-${{ matrix.name }}
+          path: bsed-*.tar.gz
+          if-no-files-found: error
+
+  test:
+    name: test ${{ matrix.name }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-24.04 }
+          - { name: linux-x64-baseline, os: ubuntu-24.04 }
+          - { name: linux-arm64, os: ubuntu-24.04-arm }
+          - { name: linux-arm64-baseline, os: ubuntu-24.04-arm }
+          - { name: macos-arm64, os: macos-15 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bsed-${{ matrix.name }}
+      - run: tar -xzf bsed-*.tar.gz bsed
+      - if: runner.os == 'Linux'
+        run: sudo locale-gen en_US.UTF-8
+      - if: runner.os == 'macOS'
+        run: brew list gnu-sed >/dev/null 2>&1 || brew install gnu-sed
+      - name: What GNU sed 4.9 did
+        if: runner.os == 'Linux'
+        run: tests/cases.py ./bsed
+      - name: Random scripts against GNU sed
+        run: |
+          gnu=$(command -v gsed || echo /usr/bin/sed)
+          tests/fuzz.py --ours ./bsed --gnu "$gnu" --seconds 30 --seed "$GITHUB_RUN_ID" --most 5 --allow 0.002
+          tests/cores.py ./bsed --gnu "$gnu" --seconds 60 --seed "$GITHUB_RUN_ID"
+
+  publish:
+    needs: test
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          merge-multiple: true
+      - run: sha256sum bsed-*.tar.gz | tee SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cat > notes.md <<EOF
+          Install, or update:
+
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/$GH_REPO/main/install.sh | sh
+          \`\`\`
+
+          Or unpack one of the archives below. The Linux ones need glibc 2.34 or later: Ubuntu 22.04, Debian 12, Fedora 35, RHEL 9. The macOS one is for Apple silicon and macOS 15 or later.
+          EOF
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "bsed ${GITHUB_REF_NAME#v}" --notes-file notes.md --generate-notes bsed-*.tar.gz SHA256SUMS

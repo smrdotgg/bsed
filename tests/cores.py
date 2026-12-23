@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Runs random scripts on files that are large enough for several threads, and compares with GNU sed.
+
+    tests/cores.py BSED [--gnu PATH] [--seconds N] [--seed N] [--most N]
+
+What can go wrong here is where one thread's block ends and the next one's starts, so the inputs have
+lines, ranges and joined lines of all lengths there. Exits with 1 if anything differs.
+"""
+import argparse, os, random, shlex, shutil, subprocess, sys, tempfile, time
+
+PATHS = ['/', '/api/v1/users', '/healthz', '/static/app.js', '/login', '/search?q=sed']
+WORDS = 'the of and a to in is was he for it with as his on be at by house water people there which would about'.split()
+
+# For each input, patterns that are common, rare and never found in it.
+ENDS = {
+    'log': ['/:00:1/', '/ 404 /', '/healthz/', '/POST.*curl/', '/ 10.1/', '/^10\\.2/', '/:0[0-9]:59 /', '/zzz/'],
+    'prose': ['/^$/', '/the/', '/^t/', '/wat/', '/water$/', '/house of/', '/zzz/'],
+    'numbers': ['/00$/', '/^1/', '/77/', '/000$/', '/12345/', '/9$/', '/zzz/'],
+}
+VERBS = ['d', 'p', 's/e/E/g', 's/[0-9]*/<&>/', '{/a/d;s/1/one/g\n}', 'y/abc/xyz/', '!d', '!s/^/> /', 'a\\\nxx', '{s/ /_/;p\n}', 'G', 's/[0-9][0-9]*/N/g']
+BEFORE = ['s/a/A/', '/x/d', '1d', '$d', '5,10d', 's/[a-z]/x/g', '$!d', '3q']
+
+WHERE = ['', '', '', '', '/a/', '/1/', '/^$/', '/\\\\$/', '/the/', '$', '$!', '/e/!', '/0$/', '/[05]$/', '/x/']
+STEPS = ['N', 'N', 'n', 'p', 's/\\n/ /', 's/\\\\\\n//', 's/a/A/g', 's/[0-9]*/<&>/', 's/\\(.*\\)\\n\\(.*\\)/\\2 \\1/', 'P', 'D', 'd', 'y/abc/xyz/', 'G', 'l 30',
+         'a\\\nafter', 'i\\\nbefore', 'c\\\ninstead', 'z', 's/^/> /', 'n;n', 's/e/&&/2', 's/\\n.*//', 'ta', 'Tb', '{N;N\n}', '{s/ /_/;n\n}', '$!{N;/1/d\n}',
+         ':@;/\\\\$/{N;s/\\\\\\n//;b@\n}', ':@;/^.\\{1,40\\}$/{$!N;s/\\n/ /;t@\n}', ':@;s/\\(.\\)\\([ .]\\)\\(.*\\)$/\\3\\1/;t@']
+
+
+def make(r, where):
+    """Writes the inputs, a few MB in all."""
+    def log(i):
+        return f'10.{r.randint(0, 3)}.{r.randint(0, 255)}.7 - - [02/Jan/2025:{i // 3600 % 24:02}:{i // 60 % 60:02}:{i % 60:02} +0000] "{r.choice(["GET", "GET", "POST"])} {r.choice(PATHS)} HTTP/1.1" {r.choice([200, 200, 304, 404])} {r.randint(0, 99999)} "curl/8"\n'
+
+    def prose():
+        return ''.join(' '.join(r.choice(WORDS) for _ in range(r.randint(1, 14))) + '\n' if r.random() > .1 else '\n' for _ in range(300))
+
+    def joined(ends):
+        return ''.join(' '.join(r.choice(WORDS) for _ in range(r.randint(0, 9))) + ('\\\n' if r.random() < ends else '\n') for _ in range(300))
+
+    files = {
+        'log': ''.join(log(i * 7) for i in range(16000)),
+        'prose': prose() * 140,
+        'numbers': ''.join(f'{r.randint(0, 10 ** r.randint(1, 9))}\n' for _ in range(180000)),
+        'joined': ''.join(joined(.4) for _ in range(60)),
+        'chains': ''.join(joined(.97) for _ in range(40)),
+        'crlf': (prose() * 14).replace('\n', '\r\n'),
+        'blank': ''.join(r.choice(['\n', '\n', '\n', 'a\n', '1 b\\\n', 'the\n']) for _ in range(300000)),
+        'open': joined(.4) * 25 + 'no end\\',
+        'long': prose() * 6 + 'x y 1 ' * 90000 + '\n' + prose() * 6,
+    }
+    for name, text in files.items():
+        with open(os.path.join(where, name), 'w', newline='') as f:
+            f.write(text)
+    return list(files)
+
+
+def ranges(r):
+    """Lines in bulk, with ranges from one pattern to another."""
+    name = r.choice(list(ENDS))
+    one = lambda: f'{r.choice(ENDS[name])},{r.choice(ENDS[name] + ["$"])}{r.choice(VERBS)}'
+    script = [one() for _ in range(r.choice([0, 1, 1, 1, 2, 3]))]
+    if not script or r.random() < .2:
+        script.insert(0, r.choice(BEFORE))
+    return '\n'.join(script), name
+
+
+def steps(r, names):
+    """Commands that take lines as they go."""
+    script = []
+    for i in range(r.randint(1, 5)):
+        step = r.choice(STEPS).replace('@', str(i))
+        # A label can't have an address.
+        script.append(step if step[0] == ':' else r.choice(WHERE) + step)
+    script = '\n'.join(script)
+    for label in 'ab':
+        if f'{"t" if label == "a" else "T"}{label}' in script:
+            script += f'\n:{label}'
+    return script, r.choice(names)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('bsed')
+    p.add_argument('--gnu', default=shutil.which('gsed') or shutil.which('sed'))
+    p.add_argument('--seconds', type=float, default=20)
+    p.add_argument('--seed', default=str(int(time.time())))
+    p.add_argument('--most', type=int, default=10, help='differences to show')
+    o = p.parse_args()
+    r = random.Random(o.seed)
+    env = {'PATH': os.environ['PATH'], 'LC_ALL': 'C'}
+    count = bad = 0
+    end = time.monotonic() + o.seconds
+    with tempfile.TemporaryDirectory(prefix='bsed-cores-') as where:
+        names = make(r, where)
+        while time.monotonic() < end:
+            script, name = ranges(r) if r.random() < .5 else steps(r, names)
+            args = r.choice([[], [], ['-n'], ['-s'], ['-z']]) + [script] + [name] * r.choice([1, 1, 2])
+            seen = []
+            try:
+                for sed, most in (o.gnu, 5), (os.path.abspath(o.bsed), 30):
+                    done = subprocess.run(['sed'] + args, executable=sed, cwd=where, env=env, capture_output=True, timeout=most)
+                    seen.append((done.returncode, done.stdout))
+            except subprocess.TimeoutExpired:
+                # Some scripts have no end, or take forever on the longest line.
+                if not seen:
+                    continue
+                seen.append(None)
+            count += 1
+            if seen[0] != seen[1]:
+                bad += 1
+                if bad <= o.most:
+                    print(f'differs: sed {shlex.join(args)}\n  GNU: {seen[0][0]}, {len(seen[0][1])} bytes; bsed: ' + (f'{seen[1][0]}, {len(seen[1][1])} bytes' if seen[1] else 'no end'))
+    print(f'{count} scripts with seed {o.seed}, {bad} differ')
+    sys.exit(bad > 0)
+
+
+if __name__ == '__main__':
+    main()

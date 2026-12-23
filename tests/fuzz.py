@@ -238,6 +238,51 @@ class Maker:
                 out.insert(at, f':l{i}')
         return '\n'.join(out)
 
+    # Which lines commands are for, with nothing else that is hard.
+
+    def spot(self):
+        r = self.r
+        k = r.random()
+        if k < 0.35:
+            return str(r.randint(1, 12))
+        if k < 0.42:
+            return '$'
+        if k < 0.47:
+            return f'{r.randint(0, 6)}~{r.randint(0, 4)}'
+        return r.choice(['/a/', '/b/', '/c/', '/a/', '/b/', '/^$/', '/q/', '/./', '//' if self.chance(0.3) else '/ab/'])
+
+    def spots(self):
+        r = self.r
+        k = r.random()
+        if k < 0.25:
+            return ''
+        a = self.spot()
+        if k > 0.55:
+            e = r.random()
+            b = f'+{r.randint(0, 5)}' if e < 0.1 else f'~{r.randint(0, 5)}' if e < 0.2 else self.spot()
+            a = f'{a},{b}'
+        return a + ('!' if self.chance(0.2) else '')
+
+    def part(self, depth):
+        r = self.r
+        k = r.random()
+        if k < 0.35 and depth > 0:
+            return self.spots() + '{\n' + '\n'.join(self.part(depth - 1) for _ in range(r.randint(1, 3))) + '\n}'
+        if k < 0.9:
+            return self.spots() + r.choice(['p', 'p', 'p', 'd', 'd', 's/a/b/', 's/b/a/p', 's/a/xa/g', 's/c/&&/', 's//z/', 'y/abc/bca/', 'G', 'P', '=', 'a\\\nX', 'i\\\nY', 'bl1', 'b'])
+        return self.spots() + r.choice(['n', 'N', 'D', 'h', 'H', 'g', 'x', 'q', 'tl1', 'T', 'l', 'z', 'c\\\nZ', 'w out'])
+
+    def parts(self):
+        s = '\n'.join(self.part(3) for _ in range(self.r.randint(1, 4)))
+        return s + '\n:l1' + ('\n' + self.part(1) if self.chance(0.5) else '') if 'l1' in s else s
+
+    def few(self):
+        """Many short lines."""
+        r = self.r
+        pool = r.choice([['a', 'b', 'c', ''], ['a', 'b', 'ab', 'c'], ['a'], [''], ['b', 'c', 'd', 'd', 'd', 'a'], ['d', 'e', 'f', 'g', 'ab']])
+        s = ''.join(r.choice(pool) + '\n' for _ in range(r.choice([r.randint(0, 6), r.randint(4, 16), r.randint(10, 60)])))
+        return (s[:-1] if self.chance(0.1) else s).encode()
+
     def broken(self):
         s = list(self.script())
         r = self.r
@@ -273,6 +318,9 @@ class Maker:
                 s = r.choice(['N;', 'N;N;', '$!N;']) + s
         elif self.kind == 'broken':
             s = self.broken()
+        elif self.kind == 'lines':
+            s = self.parts()
+            self.text = lambda most=0: self.few()
         else:
             s = self.script()
         args += ['-e', s]
@@ -399,7 +447,7 @@ def work(job):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument('--kind', default='regex,script,utf8,broken')
+    p.add_argument('--kind', default='regex,script,utf8,lines,broken')
     p.add_argument('--seed', default=str(int(time.time())))
     p.add_argument('--seconds', type=float, default=20)
     p.add_argument('--jobs', type=int, default=os.cpu_count())

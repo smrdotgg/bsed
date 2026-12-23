@@ -701,6 +701,8 @@ priv fn Machine.flush_all(mut m: Machine) needs { std.os.Libc, bsed.locale.C } f
 
 @inline
 priv fn Machine.finish_cycle(mut m: Machine, outcome: Outcome) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+    // What is for later waits until more is read, or the last cycle on these lines ends.
+    if outcome is .Again { return }
     let print = match outcome {
         .Done => !m.o.quiet
         .Quit { code: _, print } => print && !m.o.quiet
