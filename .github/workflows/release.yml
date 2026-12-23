@@ -107,6 +107,7 @@ jobs:
         run: |
           tests/fuzz.py --ours ./bsed --gnu ./gnu-sed --seconds 30 --seed "$GITHUB_RUN_ID" --most 5 --allow 0.002
           tests/cores.py ./bsed --gnu ./gnu-sed --seconds 60 --seed "$GITHUB_RUN_ID"
+          tests/loops.py ./bsed --gnu ./gnu-sed --seconds 60 --seed "$GITHUB_RUN_ID"
 
   publish:
     needs: test

@@ -6,7 +6,10 @@
 What can go wrong here is where one thread's block ends and the next one's starts, so the inputs have
 lines, ranges and joined lines of all lengths there. Exits with 1 if anything differs.
 """
-import argparse, os, random, shlex, shutil, subprocess, sys, tempfile, time
+import argparse, hashlib, os, random, shlex, shutil, signal, subprocess, sys, tempfile, threading, time
+
+# More bytes than any output that is of interest.
+MOST = 1 << 28
 
 PATHS = ['/', '/api/v1/users', '/healthz', '/static/app.js', '/login', '/search?q=sed']
 WORDS = 'the of and a to in is was he for it with as his on be at by house water people there which would about'.split()
@@ -114,6 +117,21 @@ def steps(r, names):
     return script, r.choice(names)
 
 
+def run(sed, args, where, env, seconds):
+    """The exit code, how much it printed, and a hash of that. None if it takes too long or prints too much."""
+    size, seen = 0, hashlib.sha1()
+    with subprocess.Popen(['sed'] + args, executable=sed, cwd=where, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as p:
+        timer = threading.Timer(seconds, p.kill)
+        timer.start()
+        while text := p.stdout.read(1 << 16):
+            size += len(text)
+            seen.update(text)
+            if size > MOST:
+                p.kill()
+        timer.cancel()
+    return None if p.returncode == -signal.SIGKILL else (p.returncode, size, seen.digest())
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('bsed')
@@ -133,29 +151,20 @@ def main():
         while time.monotonic() < end or known:
             script, name = known.pop() if known else r.choice([ranges, ranges, steps, steps, counted, texts, texts])(r, names)
             args = r.choice([[], [], ['-n'], ['-s'], ['-z']] if count >= len(KNOWN) else [[]]) + [script] + [name] * (r.choice([1, 1, 2]) if count >= len(KNOWN) else 2 if script[:2] == '$!' else 1)
-            seen = []
             # bsed looks right at files that nobody has touched for a while, and reads others.
             when = r.choice([1e9, time.time()])
             os.utime(os.path.join(where, name), (when, when))
-            try:
-                for sed, most in (gnu, 5), (os.path.abspath(o.bsed), 30):
-                    done = subprocess.run(['sed'] + args, executable=sed, cwd=where, env=env, capture_output=True, timeout=most)
-                    seen.append((done.returncode, done.stdout))
-                    if done.returncode == 4 and len(seen) == 1:
-                        break
-            except subprocess.TimeoutExpired:
-                # Some scripts have no end, or take forever on the longest line.
-                if not seen:
-                    continue
-                seen.append(None)
-            if len(seen) == 1:
-                # Its text has got larger than GNU sed can search.
+            theirs = run(gnu, args, where, env, 5)
+            # Some scripts have no end, print more than anyone would want, or take forever on the longest
+            # line. And with an exit code of 4, GNU sed has given up on a text that gets larger and larger.
+            if not theirs or theirs[0] == 4:
                 continue
+            seen = [theirs, run(os.path.abspath(o.bsed), args, where, env, 30)]
             count += 1
             if seen[0] != seen[1]:
                 bad += 1
                 if bad <= o.most:
-                    print(f'differs: sed {shlex.join(args)}\n  GNU: {seen[0][0]}, {len(seen[0][1])} bytes; bsed: ' + (f'{seen[1][0]}, {len(seen[1][1])} bytes' if seen[1] else 'no end'))
+                    print(f'differs: sed {shlex.join(args)}\n  GNU: {seen[0][0]}, {seen[0][1]} bytes; bsed: ' + (f'{seen[1][0]}, {seen[1][1]} bytes' if seen[1] else 'no end'))
     print(f'{count} scripts with seed {o.seed}, {bad} differ')
     sys.exit(bad > 0)
 
