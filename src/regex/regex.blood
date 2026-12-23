@@ -59,6 +59,8 @@ pub struct Regex {
     need: bsed.hunt.Needle
     /// Where matches can start, from the bytes they start with.
     sieve: bsed.hunt.Sieve
+    /// The same if all those bytes are certain, as this is faster to look for.
+    prefix: bsed.hunt.Needle
     /// For `Run`: the set, whether to take more than one, and whether there may be larger characters.
     run: bsed.hunt.Sieve
     many: bool
@@ -127,6 +129,9 @@ pub fn Regex.new(d: [u8], o: Options, l: bsed.locale.Locale) -> Regex needs { bs
         .None => bsed.hunt.Needle.none()
     }
     let sieve = if f.empty { bsed.hunt.Sieve.none() } else { bsed.hunt.Sieve.new(f.first) }
+    let known: Vec<u8> = []
+    if !f.empty { for x in f.first { if only_byte(x) is .Some(b) { known.push(b) } } }
+    let prefix = if known.len() > 1 && known.len() == f.first.len() { bsed.hunt.Needle.new(known) } else { bsed.hunt.Needle.none() }
     let leader: [u64; 4] = [0; 4]
     if f.leader is .Some(x) { leader = x.bytes }
     leader[(o.delim >> 6).to_u64()] &= ~edge[(o.delim >> 6).to_u64()]
@@ -155,7 +160,7 @@ pub fn Regex.new(d: [u8], o: Options, l: bsed.locale.Locale) -> Regex needs { bs
     let r = Regex {
         run, many: f.many, is_wide, spot, is_ascii, twins: if o.fold || o.multiline || p.has_stray || l.encoding == .Multi { .None } else { f.twins }, leader, grouped: bsed.facts.is_grouped(p),
         n, l, fold: o.fold, delim: o.delim, groups: p.groups, wordy: p.has_words, has_back: slow, has_stray: p.has_stray,
-        empty: f.empty, at_start: f.at_start, at_end: f.at_end, way: .Each, literal, need, sieve,
+        empty: f.empty, at_start: f.at_start, at_end: f.at_end, way: .Each, literal, need, sieve, prefix,
         outer: if outer.len() > 1 { bsed.hunt.Sieve.new(outer) } else { bsed.hunt.Sieve.none() },
         line: bsed.auto.Auto.blank(), text: bsed.auto.Auto.blank(), scan: bsed.auto.Auto.blank(),
         starts: bsed.auto.Auto.blank(), tail: bsed.auto.Auto.blank(),
@@ -165,6 +170,18 @@ pub fn Regex.new(d: [u8], o: Options, l: bsed.locale.Locale) -> Regex needs { bs
     }
     r.way = r.choose()
     r
+}
+
+/// The byte that is in the set, if there is just one.
+priv fn only_byte(set: [u64; 4]) -> Option<u8> {
+    let found: Option<u8> = .None
+    for i in 0..4u64 {
+        let x = set[i]
+        if x == 0 { continue }
+        if found.is_some() || x & (x - 1) != 0 { return .None }
+        found = .Some((64 * i + x.trailing_zeros()).to_u8())
+    }
+    found
 }
 
 priv fn Regex.choose(r: Regex) -> Way {
@@ -476,7 +493,7 @@ priv fn Regex.next_sieved(mut r: Regex, d: [u8], from: u64, to: u64, mut c: bsed
     if !r.line.ready { r.line.prepare(r.n, r.l, r.wordy, false, false, edge_of(r.delim)) }
     let at = from
     loop {
-        let p = r.sieve.next(d, at, to, mut c)
+        let p = if r.prefix.is_some() { r.prefix.next(d, at, to, mut c) } else { r.sieve.next(d, at, to, mut c) }
         if p == to { return false }
         let end = if r.is_puzzled(d, p) { bsed.auto.UNSURE } else { r.line.longest(r.n, d, p, to, r.before(r.line, d, p)) }
         if end < bsed.auto.UNSURE {
