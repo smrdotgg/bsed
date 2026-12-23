@@ -14,6 +14,8 @@ permissions:
 
 jobs:
   runner:
+    # Not after a trial run of the release, or one that failed.
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
     strategy:
       fail-fast: false
       matrix:
@@ -32,6 +34,8 @@ jobs:
           [ "$(echo cat | sed 's/c/b/')" = bat ]
 
   distro:
+    # Not after a trial run of the release, or one that failed.
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
     strategy:
       fail-fast: false
       matrix:
