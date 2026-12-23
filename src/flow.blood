@@ -94,6 +94,8 @@ pub struct Filling {
     number: u64
     /// The same for runs of bytes, if it's short and has nothing but the match in it.
     swap: Option<bsed.hunt.Swap>
+    /// The same if it's the match in other case.
+    paint: Option<bsed.hunt.Paint>
 }
 
 /// What the stages of a script use, apart from its patterns.
@@ -109,6 +111,8 @@ pub struct Tools {
     are_bytes: bool
     are_ascii: bool
     pub maps: Vec<bsed.script.Mapping>
+    /// What `y` does to characters, for each map with wide ones if it's about UTF-8.
+    pub wides: Vec<Option<bsed.wide.Wide>>
     /// The text of each command that has one, as it's printed.
     pub texts: Vec<std.bytes.Bytes>
     pub l: bsed.locale.Locale
@@ -146,7 +150,7 @@ pub fn Tools.new(s: bsed.script.Script, l: bsed.locale.Locale, delim: u8) -> Too
     }
     let t = Tools {
         upper: bsed.bulk.Table.new(up), lower: bsed.bulk.Table.new(down), are_bytes, are_ascii,
-        edits: s.edits.clone(), fillings: [], tables: [], maps: s.maps.clone(), texts: [], l, delim, groups: [], spare: std.bytes.Bytes.new(), settled: false,
+        edits: s.edits.clone(), fillings: [], tables: [], maps: s.maps.clone(), wides: [], texts: [], l, delim, groups: [], spare: std.bytes.Bytes.new(), settled: false,
     }
     for e in mut t.edits {
         if e.regex != bsed.script.AGAIN && s.regexes[e.regex.to_u64()].is_grouped() {
@@ -154,19 +158,24 @@ pub fn Tools.new(s: bsed.script.Script, l: bsed.locale.Locale, delim: u8) -> Too
             for p in mut e.parts { if p.group is .Some(g) && g == 1 { p.group = .Some(0) } }
         }
     }
-    for e in t.edits { t.fillings.push(filling_of(e)) }
+    for e in t.edits {
+        let f = filling_of(e)
+        if f.turns && f.number <= 1 && are_ascii { f.paint = paint_of(e, t.upper, t.lower) }
+        t.fillings.push(f)
+    }
     for m in s.maps {
         // No line has its own end in it.
         let bytes = m.bytes
         bytes[delim.to_u64()] = delim
         t.tables.push(bsed.bulk.Table.new(bytes))
+        t.wides.push(if l.encoding == .Utf8 && !m.wide.is_empty() { bsed.wide.Wide.new(m.wide) } else { .None })
     }
     for c in s.commands { t.texts.push(c.text.clone()) }
     t
 }
 
 priv fn filling_of(e: bsed.script.Edit) -> Filling {
-    let f = Filling { text: std.bytes.Bytes.new(), len: 0, pieces: [], constant: true, has_groups: false, turns: false, every: e.every, number: e.number, swap: .None }
+    let f = Filling { text: std.bytes.Bytes.new(), len: 0, pieces: [], constant: true, has_groups: false, turns: false, every: e.every, number: e.number, swap: .None, paint: .None }
     // How long the texts before and after the match are, if it's there once.
     let before: u64 = 0
     let after: u64 = 0
@@ -186,11 +195,41 @@ priv fn filling_of(e: bsed.script.Edit) -> Filling {
     }
     f.len = f.text.len()
     f.text.resize(f.len + bsed.input.PAD, 0)
-    if f.every && f.number <= 1 && !f.has_groups && !f.turns && times <= 1 && before <= bsed.hunt.SHORT && after <= bsed.hunt.SHORT {
+    if f.number <= 1 && !f.has_groups && !f.turns && times <= 1 && before <= bsed.hunt.SHORT && after <= bsed.hunt.SHORT {
         let text = f.text.view_of()
         f.swap = .Some(bsed.hunt.Swap { before: std.simd.u8x32.load_slice(text, 0), n: before, keep: times == 1, after: std.simd.u8x32.load_slice(text, before), m: after })
     }
     f
+}
+
+priv fn table_of(t: bsed.script.Turn, upper: bsed.bulk.Table, lower: bsed.bulk.Table) -> bsed.bulk.Table {
+    match t {
+        .Upper | .NextUpper => upper.clone()
+        .Lower | .NextLower => lower.clone()
+        .Keep => bsed.bulk.Table.none()
+    }
+}
+
+/// How an edit colors its matches, if it does nothing but change their case.
+priv fn paint_of(e: bsed.script.Edit, upper: bsed.bulk.Table, lower: bsed.bulk.Table) -> Option<bsed.hunt.Paint> {
+    let keep: bsed.script.Turn = .Keep
+    let once: bsed.script.Turn = .Keep
+    let out: Option<bsed.hunt.Paint> = .None
+    for p in e.parts {
+        if !p.text.is_empty() { return .None }
+        if p.group is .Some(g) {
+            if g != 0 || out.is_some() { return .None }
+            let first = table_of(if once == .Keep { keep } else { once }, upper, lower)
+            out = .Some(bsed.hunt.Paint { first, others: table_of(keep, upper, lower), same: once == .Keep })
+        }
+        if p.turn is .Some(x) {
+            if x == .NextUpper || x == .NextLower { once = x } else {
+                keep = x
+                once = .Keep
+            }
+        }
+    }
+    out
 }
 
 /// The table that does the same as an edit, if there is one: it replaces one byte by another
@@ -310,7 +349,7 @@ priv fn Stage.work(mut s: Stage, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<
             .Edit => if edit(mut rx[s.regex.to_u64()], mut t, s.which, s.show, d, r.from, r.to, mut copied, mut out) { changed = true }
             .Map => {
                 out.push(d, copied, r.from)
-                if !s.table.is_empty() { s.table[0].apply(d, r.from, r.to, mut out) } else { translate(t.maps[s.which], t.l, d, r.from, r.to, mut t.spare, mut out) }
+                if !s.table.is_empty() { s.table[0].apply(d, r.from, r.to, mut out) } else { translate(t.maps[s.which], t.wides[s.which], t.l, d, r.from, r.to, mut out) }
                 copied = r.to
                 changed = true
             }
@@ -370,8 +409,11 @@ priv fn Stage.work(mut s: Stage, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<
 }
 
 /// `y` where some characters take several bytes.
-priv fn translate(y: bsed.script.Mapping, l: bsed.locale.Locale, d: [u8], from: u64, to: u64, mut spare: std.bytes.Bytes, mut out: bsed.page.Page) needs { bsed.locale.C } {
-    spare.clear()
+pub fn translate(y: bsed.script.Mapping, w: Option<bsed.wide.Wide>, l: bsed.locale.Locale, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) needs { bsed.locale.C } requires from <= to && to <= d.len() {
+    if w is .Some(w) {
+        w.apply(d, from, to, mut out)
+        return
+    }
     let i = from
     while i < to {
         let len = l.char_at(d, i, to).len
@@ -382,10 +424,9 @@ priv fn translate(y: bsed.script.Mapping, l: bsed.locale.Locale, d: [u8], from: 
                 break
             }
         }
-        spare.push_bytes(c)
+        out.push(c, 0, c.len())
         i += len
     }
-    out.push(spare.view_of(), 0, spare.len())
 }
 
 /// Puts in what replaces the match `m`.
@@ -494,13 +535,45 @@ priv fn edit(mut r: bsed.regex.Regex, mut t: Tools, which: u64, show: Show, d: [
         }
         return any
     }
-    if t.fillings[which].swap is .Some(w) && r.can_replace(d, from, to) {
-        if !r.next(d, from, to, mut c, mut m) { return false }
-        out.push(d, copied, m.from)
-        r.replace(w, d, m.from, to, mut out)
-        copied = to
-        return true
+    if (t.fillings[which].swap.is_some() || t.fillings[which].paint.is_some()) && r.bulk(every) is .Some(s) { return edit_in_bulk(mut r, mut t, which, s, d, from, to, mut copied, mut out) }
+    edit_one_by_one(mut r, mut t, which, d, from, to, mut copied, mut out)
+}
+
+/// How much is done one by one at least once something needs that.
+const DETOUR: u64 = 512
+
+/// The same where one look at some bytes is enough to tell what to do with them.
+priv fn edit_in_bulk(mut r: bsed.regex.Regex, mut t: Tools, which: u64, s: bsed.hunt.Spot, d: [u8], from: u64, to: u64, mut copied: u64, mut out: bsed.page.Page) -> bool needs { bsed.locale.C } {
+    let any = false
+    let at = from
+    while at < to {
+        let stop = r.end_of_bulk(d, at, to)
+        if stop < to { stop = std.num.max(at, bsed.regex.line_start(d, stop, t.delim)) }
+        let c = bsed.hunt.FRESH
+        let m = bsed.regex.Span { from: at, to: at }
+        if at < stop && r.next(d, at, stop, mut c, mut m) {
+            any = true
+            out.push(d, copied, m.from)
+            let f = t.fillings[which]
+            if f.paint is .Some(p) { s.paint(p, d, m.from, stop, mut out) } else if f.swap is .Some(w) { s.replace(w, d, m.from, stop, mut out) }
+            copied = stop
+        }
+        at = stop
+        if at < to {
+            let end = if to - at <= DETOUR { to } else { bsed.regex.line_end(d, at + DETOUR, to, t.delim) }
+            if edit_one_by_one(mut r, mut t, which, d, at, end, mut copied, mut out) { any = true }
+            at = end
+        }
     }
+    any
+}
+
+priv fn edit_one_by_one(mut r: bsed.regex.Regex, mut t: Tools, which: u64, d: [u8], from: u64, to: u64, mut copied: u64, mut out: bsed.page.Page) -> bool needs { bsed.locale.C } {
+    let every = t.fillings[which].every
+    let c = bsed.hunt.FRESH
+    let m = bsed.regex.Span { from, to: from }
+    let at = from
+    let any = false
     if t.fillings[which].constant { return edit_simply(mut r, t, which, d, from, to, mut copied, mut out) }
     let last = NOWHERE
     while at < to && r.next(d, at, to, mut c, mut m) {

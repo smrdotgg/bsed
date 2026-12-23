@@ -30,6 +30,13 @@ pub fn Table.new(bytes: [u8; 256]) -> Table {
     t
 }
 
+/// One that changes nothing.
+pub fn Table.none() -> Table {
+    let bytes: [u8; 256] = [0; 256]
+    for i in 0..256u64 { bytes[i] = i.to_u8() }
+    Table.new(bytes)
+}
+
 /// What comes of doing `t` first and then `u`.
 pub fn Table.then(t: Table, u: Table) -> Table {
     let bytes = t.bytes
@@ -39,12 +46,57 @@ pub fn Table.then(t: Table, u: Table) -> Table {
 
 pub fn Table.of(t: Table, b: u8) -> u8 { t.bytes[b.to_u64()] }
 
+/// Replaces 32 bytes.
+@inline(always)
+pub fn Table.of_all(t: Table, v: simd<u8, 32>) -> simd<u8, 32> {
+    let high = v >> std.simd.u8x32.splat(4)
+    let index = v & std.simd.u8x32.splat(15)
+    let r = v
+    for k in 0..t.count { r = std.simd.u8x32.select(high == std.simd.u8x32.splat(t.rows[k]), std.simd.u8x32.swizzle(t.into[k], index), r) }
+    r
+}
+
 /// Changes nothing but `from`, into `to`.
 pub fn Table.swap(from: u8, to: u8) -> Table {
-    let bytes: [u8; 256] = [0; 256]
-    for i in 0..256u64 { bytes[i] = i.to_u8() }
+    let bytes = Table.none().bytes
     bytes[from.to_u64()] = to
     Table.new(bytes)
+}
+
+/// Tells some bytes from others.
+pub struct Marks {
+    count: u64
+    rows: [u8; 16]
+    set: [simd<u8, 32>; 16]
+}
+
+pub fn Marks.new(marked: [bool; 256]) -> Marks {
+    let zero = std.simd.u8x32.splat(0)
+    let t = Marks { count: 0, rows: [0; 16], set: [zero; 16] }
+    for h in 0..16u64 {
+        let row: [u8; 16] = [0; 16]
+        let any = false
+        for i in 0..16u64 {
+            if !marked[16 * h + i] { continue }
+            row[i] = 255
+            any = true
+        }
+        if !any { continue }
+        t.rows[t.count] = h.to_u8()
+        t.set[t.count] = std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(row))
+        t.count += 1
+    }
+    t
+}
+
+/// Which of 32 bytes are marked.
+@inline(always)
+pub fn Marks.among(t: Marks, v: simd<u8, 32>) -> u32 {
+    let high = v >> std.simd.u8x32.splat(4)
+    let index = v & std.simd.u8x32.splat(15)
+    let r = std.simd.u8x32.splat(0)
+    for k in 0..t.count { r = std.simd.u8x32.select(high == std.simd.u8x32.splat(t.rows[k]), std.simd.u8x32.swizzle(t.set[k], index), r) }
+    (r != std.simd.u8x32.splat(0)).bitmask()
 }
 
 /// Whether some other byte becomes `b`.
@@ -61,15 +113,8 @@ pub fn Table.apply(t: Table, d: [u8], from: u64, to: u64, mut out: bsed.page.Pag
     let base = out.len
     let o = out.d.slice_mut(base, base + n)
     let i: u64 = 0
-    let low = std.simd.u8x32.splat(15)
-    let four = std.simd.u8x32.splat(4)
     while i + STRIDE <= n {
-        let v = std.simd.u8x32.load_slice(d, from + i)
-        let high = v >> four
-        let index = v & low
-        let r = v
-        for k in 0..t.count { r = std.simd.u8x32.select(high == std.simd.u8x32.splat(t.rows[k]), std.simd.u8x32.swizzle(t.into[k], index), r) }
-        std.simd.u8x32.store_slice(r, mut o, i)
+        std.simd.u8x32.store_slice(t.of_all(std.simd.u8x32.load_slice(d, from + i)), mut o, i)
         i += STRIDE
     }
     while i < n {
@@ -83,15 +128,8 @@ pub fn Table.apply(t: Table, d: [u8], from: u64, to: u64, mut out: bsed.page.Pag
 @overflow(wrap)
 pub fn Table.turn(t: Table, mut d: [u8], from: u64, to: u64) requires from <= to && to <= d.len() {
     let i = from
-    let low = std.simd.u8x32.splat(15)
-    let four = std.simd.u8x32.splat(4)
     while i + STRIDE <= to {
-        let v = std.simd.u8x32.load_slice(d, i)
-        let high = v >> four
-        let index = v & low
-        let r = v
-        for k in 0..t.count { r = std.simd.u8x32.select(high == std.simd.u8x32.splat(t.rows[k]), std.simd.u8x32.swizzle(t.into[k], index), r) }
-        std.simd.u8x32.store_slice(r, mut d, i)
+        std.simd.u8x32.store_slice(t.of_all(std.simd.u8x32.load_slice(d, i)), mut d, i)
         i += STRIDE
     }
     while i < to {

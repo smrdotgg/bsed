@@ -1,0 +1,136 @@
+/// `y` where some characters take several bytes.
+namespace bsed.wide
+
+const STRIDE: u64 = 32
+
+/// How far past the start of 32 bytes something is read: a character can start in the last of them.
+const REACH: u64 = STRIDE + 3 + STRIDE
+
+/// A replacement takes up to four bytes, and what's above them is how many.
+const LENGTH: u32 = 32
+
+pub struct Wide {
+    /// What it makes of single bytes that stay single.
+    plain: bsed.bulk.Table
+    /// The bytes that start one of the other characters.
+    starts: bsed.bulk.Marks
+    /// Which 64 of `cells` the characters with these numbers have. The first are for all without a rule.
+    pages: Vec<u32>
+    /// The replacement of each character, or 0 if there is none.
+    cells: Vec<u64>
+    /// How many times as long a text can get.
+    growth: u64
+}
+
+/// None if these rules are about more than UTF-8.
+pub fn Wide.new(rules: Vec<(std.bytes.Bytes, std.bytes.Bytes)>) -> Option<Wide> {
+    let same: [u8; 256] = [0; 256]
+    for i in 0..256u64 { same[i] = i.to_u8() }
+    let bytes = same
+    let starts: [bool; 256] = [false; 256]
+    let w = Wide { plain: bsed.bulk.Table.new(same), starts: bsed.bulk.Marks.new(starts), pages: [], cells: Vec.filled(64, 0), growth: 1 }
+    // The first rule for a character counts.
+    let i = rules.len()
+    while i > 0 {
+        i -= 1
+        let (from, to) = rules[i]
+        let old = from.view_of()
+        let c = bsed.locale.utf8_at(old, 0, old.len())
+        if c.code == bsed.locale.NONE || c.len != old.len() || to.len() > 4 || to.is_empty() { return .None }
+        w.rule(c.code, to.view_of())
+        w.growth = std.num.max(w.growth, (to.len() + old.len() - 1) / old.len())
+        if old.len() == 1 && to.len() == 1 {
+            bytes[old[0].to_u64()] = to.byte(0)
+            starts[old[0].to_u64()] = false
+        } else {
+            starts[old[0].to_u64()] = true
+            if old.len() == 1 { bytes[old[0].to_u64()] = old[0] }
+        }
+    }
+    w.plain = bsed.bulk.Table.new(bytes)
+    w.starts = bsed.bulk.Marks.new(starts)
+    .Some(w)
+}
+
+/// Makes `to` the replacement of the character `code`.
+priv fn Wide.rule(mut w: Wide, code: u32, to: [u8]) {
+    let page = (code >> 6).to_u64()
+    while w.pages.len() <= page { w.pages.push(0) }
+    if w.pages[page] == 0 {
+        w.pages[page] = w.cells.len().to_u32()
+        for c in (page * 64)..(page * 64 + 64) {
+            let b = std.bytes.Bytes.new()
+            let _ = b.push_scalar(c.to_u32())
+            w.cells.push(cell(b.view_of()))
+        }
+    }
+    w.cells[w.pages[page].to_u64() + (code & 63).to_u64()] = cell(to)
+}
+
+priv fn cell(to: [u8]) -> u64 {
+    let c = to.len() << LENGTH
+    for i in 0..to.len() { c |= to[i].to_u64() << (8 * i).to_u32() }
+    c
+}
+
+/// Adds `d[from..to]` with every character replaced.
+@overflow(wrap)
+pub fn Wide.apply(w: Wide, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) requires from <= to && to <= d.len() {
+    out.reserve(w.growth * (to - from) + 2 * STRIDE)
+    let base = out.len
+    let o = out.d.slice_mut(base, out.d.len())
+    let at: u64 = 0
+    let i = from
+    while i < to && i + REACH <= d.len() {
+        let v = std.simd.u8x32.load_slice(d, i)
+        let n = std.num.min(STRIDE, to - i)
+        let left = w.starts.among(v)
+        if n < STRIDE { left &= (1u32 << n.to_u32()) - 1 }
+        std.simd.u8x32.store_slice(w.plain.of_all(v), mut o, at)
+        // Everything before `done` is in `o`, and so are the bytes that follow it here.
+        let done: u64 = 0
+        while left != 0 {
+            let k = left.trailing_zeros().to_u64()
+            left &= left - 1
+            at += k - done
+            at += w.one(d, i + k, to, mut o, at, mut done)
+            done += k
+            std.simd.u8x32.store_slice(w.plain.of_all(std.simd.u8x32.load_slice(d, i + done)), mut o, at)
+        }
+        if done < n { at += n - done }
+        i += std.num.max(n, done)
+    }
+    while i < to {
+        let len: u64 = 0
+        at += w.one(d, i, to, mut o, at, mut len)
+        i += len
+    }
+    out.len = base + at
+}
+
+/// Puts in what replaces the character at `d[i]`, and returns how long that is.
+@inline(always) @overflow(wrap)
+priv fn Wide.one(w: Wide, d: [u8], i: u64, to: u64, mut o: [u8], at: u64, mut len: u64) -> u64 {
+    let b = d[i].to_u32()
+    let code = b
+    len = 1
+    if b >= 0x80 {
+        let next = if b >= 0xC2 && b < 0xE0 && i + 1 < to { d[i + 1].to_u32() ^ 0x80 } else { 64 }
+        if next < 64 {
+            code = ((b & 0x1F) << 6) | next
+            len = 2
+        } else {
+            let c = bsed.locale.utf8_at(d, i, to)
+            code = c.code
+            len = c.len
+        }
+    }
+    let page = (code >> 6).to_u64()
+    let cell = if page < w.pages.len() { w.cells[w.pages[page].to_u64() + (code & 63).to_u64()] } else { 0 }
+    if cell == 0 {
+        for k in 0..len { o[at + k] = d[i + k] }
+        return len
+    }
+    std.bytes.store_u32_le_slice(mut o, at, cell.to_u32())
+    cell >> LENGTH
+}

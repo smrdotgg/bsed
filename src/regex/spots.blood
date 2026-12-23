@@ -1,0 +1,122 @@
+/// Matches that can be told from the bytes right around them, without an automaton.
+namespace bsed.hunt
+
+/// What has to be on one side of a byte.
+@derive(Copy, Eq)
+pub enum Near {
+    Any
+    /// Where a word starts or ends.
+    Edge
+    Start
+    End
+    /// The start of a line on the left, or its end on the right.
+    Line
+}
+
+/// Bytes of a set with something around them, or runs of them.
+pub struct Spot {
+    set: Sieve
+    word: Sieve
+    left: Near
+    right: Near
+    /// The byte that ends lines. It's not in the set.
+    delim: u8
+    /// Takes as many bytes as there are. There's nothing special around those.
+    many: bool
+}
+
+pub fn Spot.none() -> Spot { Spot { set: Sieve.none(), word: Sieve.none(), left: .Any, right: .Any, delim: 0, many: false } }
+
+/// `set` are the bytes, and `word` those that words are made of.
+pub fn Spot.new(set: [u64; 4], word: [u64; 4], left: Near, right: Near, delim: u8, many: bool) -> Spot {
+    let s = Spot { set: Sieve.new([set]), word: Sieve.new([word]), left, right, delim, many }
+    // Three sets are too much for one look at them.
+    if s.set.is_exact && s.word.is_exact { s } else { Spot.none() }
+}
+
+@inline(always)
+pub fn Spot.is_some(s: Spot) -> bool { s.set.count > 0 }
+
+/// Whether a line can't have more than one.
+pub fn Spot.is_single(s: Spot) -> bool { s.left == .Line || s.right == .Line }
+
+/// It takes more than the bytes themselves to tell.
+@inline(always)
+pub fn Spot.looks_around(s: Spot) -> bool { s.left != .Any || s.right != .Any }
+
+/// 255 where `v` isn't 0.
+@inline(always)
+priv fn full(v: simd<u8, 32>) -> simd<u8, 32> {
+    let zero = std.simd.u8x32.splat(0)
+    std.simd.u8x32.select(v == zero, zero, std.simd.u8x32.splat(255))
+}
+
+@inline(always)
+priv fn Near.is_word(n: Near) -> bool { n != .Any && n != .Line }
+
+/// Which bytes of `d[at..at + 32]` match, going by the ones before and after them: 0 where they don't.
+@inline(always) @overflow(wrap)
+pub fn Spot.around(s: Spot, d: [u8], at: u64) -> simd<u8, 32> {
+    let zero = std.simd.u8x32.splat(0)
+    let ones = std.simd.u8x32.splat(255)
+    let v = std.simd.u8x32.load_slice(d, at)
+    let before = std.simd.u8x32.load_slice(d, at - 1)
+    let after = std.simd.u8x32.load_slice(d, at + 1)
+    let m = sift(s.set.lo[0], s.set.hi[0], v)
+    if s.left == .Line { m = std.simd.u8x32.select(before == std.simd.u8x32.splat(s.delim), m, zero) }
+    if s.right == .Line { m = std.simd.u8x32.select(after == std.simd.u8x32.splat(s.delim), m, zero) }
+    if s.left.is_word() || s.right.is_word() {
+        let w = full(sift(s.word.lo[0], s.word.hi[0], v))
+        if s.left.is_word() {
+            let b = full(sift(s.word.lo[0], s.word.hi[0], before))
+            m = m & (if s.left == .Edge { b ^ w } else if s.left == .Start { w & (b ^ ones) } else { b & (w ^ ones) })
+        }
+        if s.right.is_word() {
+            let a = full(sift(s.word.lo[0], s.word.hi[0], after))
+            m = m & (if s.right == .Edge { w ^ a } else if s.right == .Start { a & (w ^ ones) } else { w & (a ^ ones) })
+        }
+    }
+    m
+}
+
+/// How bytes of a match change: the first one, and any others. They stay as many.
+pub struct Paint { pub first: bsed.bulk.Table, pub others: bsed.bulk.Table, pub same: bool }
+
+/// The new form of `d[at..at + 32]`.
+@inline(always) @overflow(wrap)
+priv fn Spot.coat(s: Spot, p: Paint, looks: bool, many: bool, d: [u8], at: u64) -> simd<u8, 32> {
+    let zero = std.simd.u8x32.splat(0)
+    let v = std.simd.u8x32.load_slice(d, at)
+    let m = if looks { s.around(d, at) } else { sift(s.set.lo[0], s.set.hi[0], v) }
+    if !many { return std.simd.u8x32.select(m == zero, v, p.first.of_all(v)) }
+    let b = sift(s.set.lo[0], s.set.hi[0], std.simd.u8x32.load_slice(d, at - 1))
+    std.simd.u8x32.select(m == zero, v, std.simd.u8x32.select(b == zero, p.first.of_all(v), p.others.of_all(v)))
+}
+
+@inline(always) @overflow(wrap)
+priv fn Spot.coats(s: Spot, p: Paint, looks: bool, many: bool, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) {
+    let n = to - from
+    out.reserve(n + HALF)
+    let base = out.len
+    let o = out.d.slice_mut(base, base + n + HALF)
+    let i: u64 = 0
+    while i < n {
+        let at = from + i
+        if at > 0 && at + HALF + 1 <= to { std.simd.u8x32.store_slice(s.coat(p, looks, many, d, at), mut o, i) } else {
+            let own: [u8; 64] = [s.delim; 64]
+            if at > 0 { own[0] = d[at - 1] }
+            let k = std.num.min(HALF, to - at)
+            for j in 0..k { own[1 + j] = d[at + j] }
+            if at + k < to { own[1 + k] = d[at + k] }
+            std.simd.u8x32.store_slice(s.coat(p, looks, many, own, 1), mut o, i)
+        }
+        i += HALF
+    }
+    out.len = base + n
+}
+
+/// Copies `d[from..to]` with the bytes of all matches changed. `from` is where a line or a match
+/// starts, and `to` where a line ends.
+pub fn Spot.paint(s: Spot, p: Paint, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) requires from <= to && to <= d.len() {
+    if s.looks_around() { s.coats(p, true, false, d, from, to, mut out) } else if s.many && !p.same { s.coats(p, false, true, d, from, to, mut out) } else { s.coats(p, false, false, d, from, to, mut out) }
+}

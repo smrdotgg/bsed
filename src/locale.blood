@@ -115,7 +115,7 @@ pub fn Locale.char_at(l: Locale, d: [u8], at: u64, end: u64) -> Char needs { C }
 
 /// Decodes UTF-8 from a byte that isn't ASCII.
 @overflow(wrap)
-priv fn utf8_at(d: [u8], at: u64, end: u64) -> Char {
+pub fn utf8_at(d: [u8], at: u64, end: u64) -> Char {
     let bad = Char { len: 1, code: NONE }
     let b = d[at].to_u32()
     let left = end - at

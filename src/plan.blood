@@ -378,7 +378,7 @@ priv fn Planner.visit(mut p: Planner, s: bsed.script.Script, t: bsed.flow.Tools,
                 g.which = c.which
                 let m = s.maps[c.which]
                 for b in 0..256u64 { if m.bytes[b] == delim && b != delim { p.broken = true } }
-                for (_, new) in m.wide { if bsed.bulk.has(new.view_of(), delim) { return .None } }
+                for (old, new) in m.wide { if bsed.bulk.has(old.view_of(), delim) || bsed.bulk.has(new.view_of(), delim) { return .None } }
                 if m.wide.is_empty() { g.table.push(t.tables[c.which].clone()) }
                 add_map(mut out, move g)
             }

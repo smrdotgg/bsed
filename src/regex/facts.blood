@@ -21,6 +21,10 @@ pub struct Facts {
     /// That is all there is, at least once if `many`, or just once.
     pub is_run: bool
     pub many: bool
+    /// Or it's one character with conditions next to it.
+    pub spot: Option<Chars>
+    pub left: bsed.hunt.Near
+    pub right: bsed.hunt.Near
 }
 
 /// A set of characters: those of one byte, and whether there may be others.
@@ -29,7 +33,7 @@ pub struct Chars { pub bytes: [u64; 4], pub wide: bool }
 
 /// `starts` and `ends` say whether `^` and `$` mean the ends of a line.
 pub fn gather(p: bsed.syntax.Pattern, n: bsed.nfa.Nfa) -> Facts {
-    let f = Facts { literal: .None, need: .None, empty: false, at_start: false, at_end: false, first: [], last: .None, leader: .None, is_run: false, many: false }
+    let f = Facts { literal: .None, need: .None, empty: false, at_start: false, at_end: false, first: [], last: .None, leader: .None, is_run: false, many: false, spot: .None, left: .Any, right: .Any }
     f.empty = passes(n)
     f.at_start = !leads(n, n.start)
     f.at_end = !comes(n)
@@ -46,6 +50,7 @@ pub fn gather(p: bsed.syntax.Pattern, n: bsed.nfa.Nfa) -> Facts {
         f.is_run = f.leader.is_some() && (n.kind == .Repeat && n.a == 1 || n.kind == .Cat && n.kids.len() == 2 && chars_of(p, n.kids[0]).is_some() && p.nodes[n.kids[1].to_u64()].a == 0)
         f.many = f.is_run
     }
+    if f.is_run { f.spot = f.leader } else { f.find_spot(p, x) }
     if !p.has_stray {
         let s = Search { best: [], odds: std.u64.MAX, run: [], plain: true }
         s.visit(p, p.root, true)
@@ -54,6 +59,59 @@ pub fn gather(p: bsed.syntax.Pattern, n: bsed.nfa.Nfa) -> Facts {
         if !s.best.is_empty() { f.need = .Some(s.best) }
     }
     f
+}
+
+/// Checks whether node `x` is a character with at most one condition on each side.
+priv fn Facts.find_spot(mut f: Facts, p: bsed.syntax.Pattern, x: u32) {
+    if p.nodes[x.to_u64()].kind != .Cat { return }
+    let body: Option<Chars> = .None
+    for k in p.nodes[x.to_u64()].kids {
+        let y = k
+        if p.nodes[y.to_u64()].kind == .Assert {
+            let .Some(near) = near_of(p.nodes[y.to_u64()].a, body.is_some()) else { return }
+            if body.is_none() {
+                if f.left != .Any { return }
+                f.left = near
+            } else {
+                if f.right != .Any { return }
+                f.right = near
+            }
+            continue
+        }
+        while p.nodes[y.to_u64()].kind == .Group { y = p.nodes[y.to_u64()].kids[0] }
+        if body.is_some() { return }
+        body = chars_of(p, y)
+        if body.is_none() { return }
+    }
+    f.spot = body
+}
+
+/// What condition `c` wants on one side of a character.
+priv fn near_of(c: u32, after: bool) -> Option<bsed.hunt.Near> {
+    match bsed.syntax.condition_of(c) {
+        .LineStart | .TextStart => if after { .None } else { .Some(.Line) }
+        .LineEnd | .TextEnd => if after { .Some(.Line) } else { .None }
+        .WordStart => .Some(.Start)
+        .WordEnd => .Some(.End)
+        .WordEdge => .Some(.Edge)
+        .NotWordEdge => .None
+    }
+}
+
+/// Whether the first group is the whole match: there's nothing else but conditions.
+pub fn is_grouped(p: bsed.syntax.Pattern) -> bool {
+    let n = p.nodes[p.root.to_u64()]
+    if n.kind == .Group { return true }
+    if n.kind != .Cat { return false }
+    let groups: u64 = 0
+    for k in n.kids {
+        match p.nodes[k.to_u64()].kind {
+            .Group => groups += 1
+            .Assert => {}
+            _ => return false
+        }
+    }
+    groups == 1
 }
 
 /// What node `x` takes, if that is always one character.

@@ -24,15 +24,21 @@ priv fn put(d: [u8], from: u64, mut o: [u8], k: u64) {
     std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(d, from + HALF), mut o, k + HALF)
 }
 
+/// Bits for which bytes of `d[at..at + LAP]` match.
+@inline(always) @overflow(wrap)
+priv fn Spot.bits(s: Spot, looks: bool, d: [u8], at: u64) -> u64 {
+    if looks { bits_of(s.around(d, at)).to_u64() | bits_of(s.around(d, at + HALF)).to_u64() << 32 } else { s.set.block_of_one(d, at).to_u64() | s.set.block_of_one(d, at + HALF).to_u64() << 32 }
+}
+
 /// Writes the new form of `d[at..at + LAP]` to offset `k` of `o` and returns where it ends. Only the
 /// first `size` bytes can be in a run. `inside` tells whether a run is going on.
 ///
 /// Every piece is copied as if it were as long as can be, and the next one goes over what was too
 /// much. That takes no decisions, other than how many runs there are.
 @inline(always) @overflow(wrap)
-priv fn Sieve.lap(s: Sieve, w: Swap, many: bool, keep: bool, d: [u8], at: u64, size: u64, mut inside: u64, mut o: [u8], from: u64) -> u64 {
+priv fn Spot.lap(s: Spot, w: Swap, looks: bool, many: bool, keep: bool, d: [u8], at: u64, size: u64, mut inside: u64, mut o: [u8], from: u64) -> u64 {
     let k = from
-    let mask = s.block_of_one(d, at).to_u64() | s.block_of_one(d, at + HALF).to_u64() << 32
+    let mask = s.bits(looks, d, at)
     if size < LAP { mask &= (1u64 << size) - 1 }
     if mask | inside == 0 {
         put(d, at, mut o, k)
@@ -98,17 +104,19 @@ priv fn Sieve.lap(s: Sieve, w: Swap, many: bool, keep: bool, d: [u8], at: u64, s
     k + (LAP - pos)
 }
 
-/// The same close to the end of the buffer, where there isn't enough to read.
+/// The same close to the start or the end of the buffer or of the lines, where some of what a lap
+/// looks at isn't there. It takes the ends of lines for that.
 @cold @overflow(wrap)
-priv fn Sieve.last_lap(s: Sieve, w: Swap, many: bool, d: [u8], at: u64, size: u64, mut inside: u64, mut o: [u8], k: u64) -> u64 {
-    let own: [u8; 128] = [0; 128]
-    let n = std.num.min(size, d.len() - at)
-    let _ = std.slice.copy_bytes(mut own[0..n], d[at..at + n])
-    s.lap(w, many, w.keep, own, 0, size, mut inside, mut o, k)
+priv fn Spot.edge_lap(s: Spot, w: Swap, looks: bool, many: bool, d: [u8], at: u64, to: u64, size: u64, mut inside: u64, mut o: [u8], k: u64) -> u64 {
+    let own: [u8; 160] = [s.delim; 160]
+    if at > 0 { own[0] = d[at - 1] }
+    let n = std.num.min(LAP + 1, to - at)
+    let _ = std.slice.copy_bytes(mut own[1..1 + n], d[at..at + n])
+    s.lap(w, looks, many, w.keep, own, 1, size, mut inside, mut o, k)
 }
 
 @inline(always) @overflow(wrap)
-priv fn Sieve.laps(s: Sieve, w: Swap, many: bool, keep: bool, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) {
+priv fn Spot.laps(s: Spot, w: Swap, looks: bool, many: bool, keep: bool, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) {
     let at = from
     let inside: u64 = 0
     // What a lap can write at most, counting what is too much.
@@ -121,7 +129,8 @@ priv fn Sieve.laps(s: Sieve, w: Swap, many: bool, keep: bool, d: [u8], from: u64
         let k: u64 = 0
         while at < to && k < lot {
             let size = std.num.min(to - at, LAP)
-            k = if at + 2 * LAP <= d.len() { s.lap(w, many, keep, d, at, size, mut inside, mut o, k) } else { s.last_lap(w, many, d, at, size, mut inside, mut o, k) }
+            let easy = at + 2 * LAP <= d.len() && (!looks || (at > 0 && at + LAP < to))
+            k = if easy { s.lap(w, looks, many, keep, d, at, size, mut inside, mut o, k) } else { s.edge_lap(w, looks, many, d, at, to, size, mut inside, mut o, k) }
             // What comes after the end was copied as well.
             k -= LAP - size
             at += LAP
@@ -130,13 +139,12 @@ priv fn Sieve.laps(s: Sieve, w: Swap, many: bool, keep: bool, d: [u8], from: u64
     }
 }
 
-/// Copies `d[from..to]` to `out` with every run of bytes of the only set replaced, or every such byte
-/// unless `many`. No run goes on after `to`.
-pub fn Sieve.replace(s: Sieve, w: Swap, many: bool, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) requires from <= to && to <= d.len() {
-    if many {
-        if w.keep { s.laps(w, true, true, d, from, to, mut out) } else { s.laps(w, true, false, d, from, to, mut out) }
-    } else if w.keep { s.laps(w, false, true, d, from, to, mut out) } else { s.laps(w, false, false, d, from, to, mut out) }
+/// Copies `d[from..to]` to `out` with every match replaced. `from` is where a line or a match starts,
+/// and `to` where a line ends.
+pub fn Spot.replace(s: Spot, w: Swap, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) requires from <= to && to <= d.len() {
+    if s.looks_around() {
+        if w.keep { s.laps(w, true, false, true, d, from, to, mut out) } else { s.laps(w, true, false, false, d, from, to, mut out) }
+    } else if s.many {
+        if w.keep { s.laps(w, false, true, true, d, from, to, mut out) } else { s.laps(w, false, true, false, d, from, to, mut out) }
+    } else if w.keep { s.laps(w, false, false, true, d, from, to, mut out) } else { s.laps(w, false, false, false, d, from, to, mut out) }
 }
-
-/// Whether [[Sieve.replace]] can be used.
-pub fn Sieve.can_replace(s: Sieve) -> bool { s.is_exact && s.count == 1 }

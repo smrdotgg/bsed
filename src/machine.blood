@@ -1003,20 +1003,7 @@ priv fn Machine.translate(mut m: Machine, which: u64) needs { bsed.locale.C } {
             return
         }
         m.tables[which].apply(d, i, end, mut m.spare)
-    } else {
-        while i < end {
-            let len = m.l.char_at(d, i, end).len
-            let c = d[i..i + len]
-            for (from, to) in y.wide {
-                if std.bytes.eq(from.view_of(), c) {
-                    c = to.view_of()
-                    break
-                }
-            }
-            m.spare.push(c, 0, c.len())
-            i += len
-        }
-    }
+    } else { bsed.flow.translate(y, m.tools.wides[which], m.l, d, i, end, mut m.spare) }
     m.space.adopt(mut m.spare)
 }
 
