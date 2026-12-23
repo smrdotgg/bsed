@@ -139,7 +139,7 @@ def chains(r):
         i += max(n, 1)
     p = r.choice([''] * 6 + ['^']) + p + edge() + r.choice([''] * 9 + ['$'])
     piece = lambda: r.choice(['&', '-', '', 'xyz', ', ', 'long ' * 7] + [f'\\{g + 1}' for g in range(groups)] * 3)
-    new = ''.join(piece() for _ in range(r.choice([0, 1, 2, 3, 5]))).replace('&', r.choice(['&', '&', '<&>', r'\U&\E']))
+    new = ''.join(piece() for _ in range(r.choice([0, 1, 2, 3, 5]))).replace('&', r.choice(['&', '&', '<&>', '&' if wordy else r'\U&\E']))
     return units, r.choice([['-E', f's/{p}/{new}/g']] * 5 + [['-E', f's/{p}/{new}/'], ['-E', f's/{p}/{new}/2'], ['-nE', f's/{p}/{new}/gp'], ['-nE', f'/{p}/p'], ['-E', f'/{p}/d'], ['-E', f'/a/s/{p}/{new}/g'],
                             ['-E', f's/{p}/{new}/Ig'], ['-E', f'$!N;s/{p}/{new}/g'], ['-zE', f's/{p}/{new}/g'], ['-E', f'/x/{{s/{p}/{new}/;t\ns/a/b/\n}}'], ['-E', f's/{p}/{new}/3g']])
 
@@ -167,8 +167,11 @@ def main():
             # bsed looks right at files that nobody has touched for a while, and reads others.
             when = r.choice([1e9, time.time()])
             os.utime(path, (when, when))
-            # In the C locale, GNU sed's \\U makes 0xFF of all that isn't ASCII.
-            env = {'PATH': os.environ['PATH'], 'LC_ALL': UTF8 if '\\U' in ' '.join(args) else r.choice(['C', UTF8]), 'BLOOD_THREADS': r.choice(['1', '4'])}
+            # GNU sed's \\U makes 0xFF of all that isn't ASCII in the C locale, and in others it finds edges
+            # of words next to that.
+            script = ' '.join(args)
+            locale = UTF8 if '\\U' in script else 'C' if '\\b' in script or '\\<' in script or '\\>' in script else r.choice(['C', UTF8])
+            env = {'PATH': os.environ['PATH'], 'LC_ALL': locale, 'BLOOD_THREADS': r.choice(['1', '4'])}
             seen = []
             for sed in seds:
                 done = subprocess.run(['sed'] + args + ['in'], executable=sed, cwd=where, env=env, capture_output=True)

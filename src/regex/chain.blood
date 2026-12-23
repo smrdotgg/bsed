@@ -40,8 +40,8 @@ pub struct Chain {
     edges: Vec<u64>
     /// So many parts tell whether there is a match.
     enough: u64
-    /// It has to end where the line does.
-    ends: bool
+    /// It has to end where the line does, and might not.
+    pub ends: bool
     /// Some part is `wide`, so this is only right for text in ASCII.
     is_narrow: bool
     /// Bytes that are part of words. In UTF-8, some can't tell.
@@ -71,7 +71,9 @@ pub fn Chain.new(p: bsed.syntax.Pattern, delim: u8, whole: bool, word: [u64; 4],
     b.visit(p, p.root)
     if !b.fits || !b.c.is_forced() { return Chain.none() }
     for e in b.c.edges { if e == std.u64.MAX { return Chain.none() } }
-    b.c.enough = b.c.parts.len()
+    let n = b.c.parts.len()
+    if b.c.ends && b.c.parts[n - 1].most == std.u64.MAX && b.c.takes_all(b.c.parts[n - 1].set) { b.c.ends = false }
+    b.c.enough = n
     while !b.c.ends && b.c.enough > 1 && b.c.parts[b.c.enough - 1].kind == .Many && b.c.parts[b.c.enough - 1].least == 0 { b.c.enough -= 1 }
     b.c
 }
@@ -165,6 +167,13 @@ priv fn Chain.is_forced(c: Chain) -> bool {
         }
     }
     n > 0
+}
+
+/// Whether a set has all there can be.
+priv fn Chain.takes_all(c: Chain, set: [u64; 4]) -> bool {
+    let all = set
+    if !c.is_whole { all[(c.delim >> 6).to_u64()] |= 1u64 << (c.delim & 63) }
+    all[0] & all[1] & all[2] & all[3] == std.u64.MAX
 }
 
 /// Whether a set has only bytes of words, or none.

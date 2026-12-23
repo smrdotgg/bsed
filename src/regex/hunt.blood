@@ -785,6 +785,9 @@ pub fn Trail.new(set: [u64; 4]) -> Trail {
     Trail { set, lo: std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(lo)), hi: std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(hi)), is_exact: kinds <= 8 }
 }
 
+@inline(always)
+pub fn Trail.takes(t: Trail, b: u8) -> bool { has(t.set, b) }
+
 /// Where the bytes start that are in the set and end at `end`, but not before `from`.
 @inline(always) @overflow(wrap)
 pub fn Trail.back(t: Trail, d: [u8], from: u64, end: u64) -> u64 {

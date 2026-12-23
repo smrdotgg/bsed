@@ -87,9 +87,9 @@ def times(c):
 
 def fill(text, name, lines):
     """Replaces what is between two comments in the README."""
-    begin, end = f"<!-- {name}: bench/report.py -->\n", f"\n<!-- end of {name} -->"
+    begin, end = f"<!-- {name}: bench/report.py -->\n", f"<!-- end of {name} -->"
     head, rest = text.split(begin)
-    return head + begin + "\n".join(lines) + end + rest.split(end)[1]
+    return head + begin + "\n".join(lines) + "\n" + end + rest.split(end)[1]
 
 
 def compare(cases):

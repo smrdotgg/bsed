@@ -162,6 +162,23 @@ pub fn Regex.new(d: [u8], o: Options, l: bsed.locale.Locale) -> Regex needs { bs
     }
     let f = bsed.facts.gather(p, n)
     let slow = p.has_back || p.has_stray || l.encoding == .Multi
+    let chain = bsed.chain.Chain.none()
+    let whole = bsed.chain.Chain.none()
+    if !slow && !o.multiline {
+        let word: [u64; 4] = [0; 4]
+        if p.has_words {
+            let sides = bsed.auto.sides_of(n, l, true)
+            for b in 0..256u64 { if sides[b] == .Word { word[b >> 6] |= 1u64 << (b & 63) } }
+        }
+        chain = bsed.chain.Chain.new(p, o.delim, false, word, l.encoding == .Utf8)
+        whole = bsed.chain.Chain.new(p, o.delim, true, word, l.encoding == .Utf8)
+        // As in `x.*$`, which gets there anyway.
+        if chain.is_some() && whole.is_some() && !chain.ends && !whole.ends { f.at_end = false }
+        if f.at_end && !f.at_start {
+            chain = bsed.chain.Chain.none()
+            whole = bsed.chain.Chain.none()
+        }
+    }
     let edge: [u64; 4] = [0; 4]
     edge[(o.delim >> 6).to_u64()] = 1u64 << (o.delim & 63)
     let outer: Vec<[u64; 4]> = []
@@ -190,7 +207,7 @@ pub fn Regex.new(d: [u8], o: Options, l: bsed.locale.Locale) -> Regex needs { bs
             known.push(b)
         }
     }
-    let prefix = if known.len() > 1 { bsed.hunt.Needle.new(bsed.hunt.Text { bytes: known, loose: Vec.filled(known.len(), 0) }) } else { bsed.hunt.Needle.none() }
+    let prefix = if known.len() > 0 { bsed.hunt.Needle.new(bsed.hunt.Text { bytes: known, loose: Vec.filled(known.len(), 0) }) } else { bsed.hunt.Needle.none() }
     if prefix.odds > sieve.odds { prefix = bsed.hunt.Needle.none() }
     let leader: [u64; 4] = [0; 4]
     if f.leader is .Some(x) { leader = x.bytes }
@@ -255,17 +272,6 @@ pub fn Regex.new(d: [u8], o: Options, l: bsed.locale.Locale) -> Regex needs { bs
         whole_trail = bsed.hunt.Trail.new(set)
         set[(o.delim >> 6).to_u64()] &= ~edge[(o.delim >> 6).to_u64()]
         trail = bsed.hunt.Trail.new(set)
-    }
-    let chain = bsed.chain.Chain.none()
-    let whole = bsed.chain.Chain.none()
-    if !slow && !o.multiline && (f.at_start || !f.at_end) {
-        let word: [u64; 4] = [0; 4]
-        if p.has_words {
-            let sides = bsed.auto.sides_of(n, l, true)
-            for b in 0..256u64 { if sides[b] == .Word { word[b >> 6] |= 1u64 << (b & 63) } }
-        }
-        chain = bsed.chain.Chain.new(p, o.delim, false, word, l.encoding == .Utf8)
-        whole = bsed.chain.Chain.new(p, o.delim, true, word, l.encoding == .Utf8)
     }
     let r = Regex {
         place, rim, seam, trail, whole_trail, most, is_bare, is_loose, chain, whole,
@@ -780,7 +786,12 @@ priv fn Regex.next_seam(r: Regex, whole: bool, d: [u8], from: u64, to: u64, mut 
         let p = r.seam.next(d, at, to, mut c)
         if p == to { return to }
         end = if r.is_bare { p } else { p + 1 }
-        let start = if whole { r.whole_trail.back(d, at, end) } else { r.trail.back(d, at, end) }
+        // The search doesn't look at every byte, so there may be more of them.
+        if end < to && (if whole { r.whole_trail.takes(d[end]) } else { r.trail.takes(d[end]) }) {
+            at = p + 1
+            continue
+        }
+        let start = if whole { r.whole_trail.back(d, from, end) } else { r.trail.back(d, from, end) }
         if start < end || r.is_bare { return if end - start > r.most { end - r.most } else { start } }
         at = p + 1
     }

@@ -89,12 +89,15 @@ CASES = [
     ("Carriage returns", "dos", 1, ["s/\r$//"], "C"),
     ("Start of the line", "prose", 1, ["s/^/> /"], "C"),
     ("Second field", "table", 1, ["-E", "s/\t[^\t]*/\t-/2"], "C"),
+    ("First word", "log", 1, ["s/[^ ]* //"], "C"),
+    ("Quoted texts", "log", 1, ["s/\"[^\"]*\"/\"\"/g"], "C"),
     ("Every word, capitalized", "prose", 0.5, ["-E", r"s/\b[a-z]/\U&/g"], US),
     # Groups and back references.
     ("Groups, swapped", "table", 0.5, ["-E", r"s/^([^\t]*)\t([^\t]*)\t/\2\t\1\t/"], "C"),
     ("Groups, swapped", "table", 0.5, ["-E", r"s/^([^\t]*)\t([^\t]*)\t/\2\t\1\t/"], US),
     ("Fields of a log", "log", 0.2, ["-E", r"s/^([^ ]+) [^ ]+ [^ ]+ \[([^]]+)\] \"([A-Z]+) ([^ ]+).*/\2 \1 \3 \4/"], "C"),
     ("Dates, reordered", "table", 0.5, ["-E", r"s/([0-9]{4})-([0-9]{2})-([0-9]{2})/\3.\2.\1/g"], "C"),
+    ("Pairs of words, swapped", "prose", 0.5, ["-E", r"s/([a-z]+) ([a-z]+)/\2 \1/g"], "C"),
     ("Double letters", "prose", 0.2, [r"s/\(.\)\1/<\1>/g"], "C"),
     ("Repeated words", "prose", 0.2, ["-E", r"s/\b([a-z]+) \1\b/\1/g"], "C"),
     # Selecting lines.
