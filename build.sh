@@ -1,15 +1,15 @@
 #!/bin/sh
-# Builds bsed as it is in releases. On Linux it then needs no shared libraries, so it starts a third
-# faster and runs on any distribution.
+# Builds bsed as it is in releases: so that it starts sooner than after a plain `blood build`. On Linux it
+# then needs no shared libraries either, and runs on any distribution.
 #
 # usage: ./build.sh [OUT]
 set -eu
 out=${1:-bsed}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+add=
 if [ "$(uname)" = Linux ]; then
-    # Blood has no option for this, but lets a script do the linking.
     clang=${BLOOD_CC:-clang}
-    tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' EXIT
     # Blood's runtime asks this whether there are other threads when it starts, and reads a file to
     # be safe if it gets no answer. The C library's own never has one in a static program.
     cat > "$tmp/dlsym.c" <<END
@@ -21,12 +21,21 @@ void *dlsym(void *in, const char *name) {
 }
 END
     "$clang" -O2 -fPIC -c "$tmp/dlsym.c" -o "$tmp/dlsym.o"
+    add="'$tmp/dlsym.o' -static-pie"
+elif [ "$(uname) $(uname -m)" = "Darwin arm64" ]; then
+    clang=${BLOOD_CC:-cc}
+    "$clang" -c macos/lazy.s -o "$tmp/lazy.o"
+    # With one namespace for all libraries, those functions that remain are found in half the time.
+    add="'$tmp/lazy.o' -Wl,-flat_namespace"
+fi
+if [ -n "$add" ]; then
+    # Blood has no option for these, but lets a script do the linking.
     cat > "$tmp/clang" <<END
 #!/bin/sh
 for a in "\$@"; do
     case "\$a" in -c | -S | -E | --version | -v | -print-* | --print-*) exec "$clang" "\$@" ;; esac
 done
-exec "$clang" "\$@" "$tmp/dlsym.o" -static-pie
+exec "$clang" "\$@" $add
 END
     chmod +x "$tmp/clang"
     export BLOOD_CC="$tmp/clang"
