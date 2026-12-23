@@ -31,9 +31,13 @@ pub enum Act {
     Instead
     /// Does what is in `inner`.
     Block
+    /// Adds the number of a line before it.
+    Count
+    /// Has an edit's text instead of the end of a line, except for every `by`th.
+    Join
 }
 
-/// Which lines come out of an edit.
+/// Which lines come out of an edit. For [[Act.Count]], `Changed` is for none but the numbers.
 @derive(Copy, Eq)
 pub enum Show {
     All
@@ -359,6 +363,10 @@ const SPELL: u64 = 1 << 14
 
 /// Does its part on the lines `d[from..to]`. False if they stay as they are.
 priv fn Stage.work(mut s: Stage, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, mut t: Tools, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) -> bool needs { bsed.locale.C } {
+    if s.act == .Join {
+        bsed.bulk.join(d, from, to, t.fillings[s.which].text.view_of(), t.fillings[s.which].len, s.by, s.by - 1 - (t.line - 1) % s.by, t.delim, mut out)
+        return true
+    }
     let p = Picker.new(from, to)
     if s.by > 0 { p.skip = if t.line <= s.first { s.first - t.line } else { (s.by - (t.line - s.first) % s.by) % s.by } }
     if s.guard < NONE { rx[s.guard.to_u64()].begin_briefly() }
@@ -375,6 +383,9 @@ priv fn Stage.work(mut s: Stage, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<
             copied = p.at
         } else if copied > from { changed = true }
     }
+    // The number of the line that starts at `counted`.
+    let number = t.line
+    let counted = from
     let sifts = picks && rx[s.guard.to_u64()].is_fixed()
     let before = p.at
     while p.next(s, mut rx, mut ranges, mut t, d, mut r) {
@@ -393,6 +404,15 @@ priv fn Stage.work(mut s: Stage, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<
             }
             .Keep => {
                 out.push(d, r.from, r.to)
+                copied = r.to
+            }
+            .Count => {
+                changed = true
+                number += std.bytes.count_byte(d[counted..r.from], '\n')
+                let shown = s.show == .All
+                if shown { out.push(d, copied, r.from) }
+                number = bsed.bulk.number(d, r.from, r.to, number, shown, mut out)
+                counted = r.to
                 copied = r.to
             }
             .Block => {
@@ -631,7 +651,7 @@ priv fn edit_text(mut r: bsed.regex.Regex, t: Tools, which: u64, d: [u8], from: 
         any = true
         out.push(d, copied, m.from)
         at = m.from
-        if every && n == r.fixed_len() { at = r.cover(words, d, m.from, to, mut out) }
+        if n == r.fixed_len() { at = r.cover(words, every, d, m.from, to, mut out) }
         if at == m.from { at = r.replace(words, n, every, d, m.from, to, mut out) }
         copied = at
         if at == m.from {

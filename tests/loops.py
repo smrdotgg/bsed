@@ -36,9 +36,10 @@ def finds(r):
     if r.random() < .3:
         text = text[:r.randint(1, len(text))]
     t, same = quoted(text), ''.join(r.choice(few.replace('.', '-')) for _ in text)
+    how = r.choice(['', 'g'])
     return units, r.choice([
-        [f'/{t}/d'], ['-n', f'/{t}/p'], [f'/{t}/!d'], ['-n', f'/{t}/!p'], [f's/{t}/{same}/g'], [f's/{t}/{same}/g;/{quoted(text[0])}/d'],
-        [f'/{t}/d;s/a/bb/'], [f'2,$s/{t}/{same}/g'], ['-n', f'/{t}/!s/a/b/gp'], ['-z', f'/{t}/d'],
+        [f'/{t}/d'], ['-n', f'/{t}/p'], [f'/{t}/!d'], ['-n', f'/{t}/!p'], [f's/{t}/{same}/{how}'], [f's/{t}/{same}/{how};/{quoted(text[0])}/d'],
+        [f'/{t}/d;s/a/bb/'], [f'2,$s/{t}/{same}/{how}'], ['-n', f'/{t}/!s/a/b/gp'], ['-z', f'/{t}/d'],
     ])
 
 
@@ -58,6 +59,26 @@ def edges(r):
         [f's/{p}/{new}/{how}'], [f's/{p}/{new}/{how}'], [f'/{p}/d'], ['-n', f'/{p}/p'], [f'/{p}/!d'], ['-n', f'/{p}/!p'], [f's/{p}/{new}/{how};/{r.choice(["^$", p])}/d'],
         [f'/a/s/{p}/{new}/'], [f'/{p}/s/a/{new}/g'], ['-z', f's/{p}/{new}/'], ['-n', f's/{p}/{new}/p'], [f'/{p}/{{s/a/b/;d\n}}'],
     ])
+
+
+def joins(r):
+    """Every so many lines on one."""
+    word = lambda n: ''.join(r.choice('ab ') for _ in range(n))
+    line = r.choice([0, 1, 3, 20, 60, 150, 3000])
+    units = [word(r.randint(0, 2 * line)) for _ in range(40)]
+    more = r.choice(['N', '$!N'])
+    n = r.choice([1, 1, 1, 2, 3, 8])
+    new = r.choice(['', ' ', '\\t', ', ', '<&>', '\\n', 'x' * 33])
+    return units, [';'.join([more] * n + [f's/\\n/{new}/' + ('g' if n > 1 or r.random() < .5 else '')])]
+
+
+def numbers(r):
+    """Numbers of lines, all of them or some."""
+    word = lambda n: ''.join(r.choice('ab ') for _ in range(n))
+    line = r.choice([0, 0, 1, 3, 20, 60, 1000])
+    units = [word(r.randint(0, 2 * line)) for _ in range(40)]
+    which = r.choice(['', '', '/a/', '/ab*a/', '/^$/', '/b/!', '3~4', '5,99', '$!', '$', '/aa/,/bb/', '9,/b/'])
+    return units, r.choice([[f'{which}='], [f'{which}='], ['-n', f'{which}='], [f's/a/xy/;{which}='], ['-n', f's/a/xy/;{which}='], [f'/a/d;{which}='], [f'{which}=;s/b/c/'], ['-n', f'{which}{{=;p\n}}'], ['-z', f'{which}='], ['-n', f'{which}=;/b/p']])
 
 
 def cases(r):
@@ -92,7 +113,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='bsed-loops-') as where:
         path = os.path.join(where, 'in')
         while time.monotonic() < end:
-            units, args = r.choice([finds, edges, cases])(r)
+            units, args = r.choice([finds, finds, edges, cases, joins, numbers])(r)
             size = r.choice(SIZES)
             text = text_in(r, units, size)
             with open(path, 'w', newline='', encoding='utf-8') as f:

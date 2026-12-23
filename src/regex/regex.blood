@@ -294,7 +294,7 @@ pub fn Regex.fixed(r: Regex) -> Option<Vec<u8>> {
 }
 
 /// For a pattern that only matches one text: does what [[bsed.hunt.Needle.cover]] does.
-pub fn Regex.cover(r: Regex, words: simd<u8, 32>, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) -> u64 requires from <= to && to <= d.len() { r.literal.cover(words, d, from, to, mut out) }
+pub fn Regex.cover(r: Regex, words: simd<u8, 32>, every: bool, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) -> u64 requires from <= to && to <= d.len() { r.literal.cover(words, every, r.delim, d, from, to, mut out) }
 
 /// The same with [[bsed.hunt.Needle.replace]].
 pub fn Regex.replace(r: Regex, words: simd<u8, 32>, n: u64, every: bool, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) -> u64 requires from <= to && to <= d.len() { r.literal.replace(words, n, every, r.delim, d, from, to, mut out) }

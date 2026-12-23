@@ -73,11 +73,11 @@ priv fn size_for(p: Part) -> u64 needs { std.os.Libc } {
 }
 
 /// Runs the stages on a part of a file and writes the result to `out`. The lines are counted if
-/// `counts` says so. If the number of the first one is needed, that's `line`, or else 0. This only stops early if the file has got shorter.
-pub fn run(p: Part, stages: Vec<bsed.flow.Stage>, regexes: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, tools: bsed.flow.Tools, out: i32, counts: bool, line: u64) -> Reached needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C, bsed.posix.Calls } fails { Trouble } {
+/// `counts` says so. If the number of the first one is needed, that's `line`, or else 0. This stops
+/// early if the file has got shorter, or before the last lines if they are less than a `group`.
+pub fn run(whole: Part, stages: Vec<bsed.flow.Stage>, regexes: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, tools: bsed.flow.Tools, out: i32, counts: bool, line: u64, group: u64) -> Reached needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C, bsed.posix.Calls } fails { Trouble } {
+    let p = whole
     let workers = size_for(p)
-    let lane = bsed.lane.Lane.new((p.to - p.from + BLOCK - 1) / BLOCK, workers)
-    let common = Common { ready: Vec.from_fn(lane.slots) { _ => .None }, free: [], trouble: .None, reached: Reached { at: p.from, lines: 0 }, ranges: ranges.clone(), guess: ranges.clone(), guessed: 0 }
     let view = bsed.view.View.new(p.raw, p.to)
     let lines: Vec<u64> = []
     if line > 0 {
@@ -86,7 +86,10 @@ pub fn run(p: Part, stages: Vec<bsed.flow.Stage>, regexes: Vec<bsed.regex.Regex>
             next += n
             next - n
         }
+        p.to = without(p, view, (next - line) % group, tools.delim)
     }
+    let lane = bsed.lane.Lane.new((p.to - p.from + BLOCK - 1) / BLOCK, workers)
+    let common = Common { ready: Vec.from_fn(lane.slots) { _ => .None }, free: [], trouble: .None, reached: Reached { at: p.from, lines: 0 }, ranges: ranges.clone(), guess: ranges.clone(), guessed: 0 }
     let q = Crew { view: move view, lane: move lane, common: std.sync.Mutex.new(move common), out, counts, lines }
     let _ = std.tasks.run_workers(workers) { _ =>
         let w = Worker {
@@ -102,6 +105,17 @@ pub fn run(p: Part, stages: Vec<bsed.flow.Stage>, regexes: Vec<bsed.regex.Regex>
     if std.mem.take(mut left.trouble) is .Some(t) { return fail t }
     ranges = left.ranges.clone()
     left.reached
+}
+
+/// Where a part ends without its last `n` lines. If they are long, there may be nothing left.
+priv fn without(p: Part, view: bsed.view.View, n: u64, delim: u8) -> u64 needs { std.os.Libc, bsed.posix.Calls } {
+    if n == 0 { return p.to }
+    if view.is_whole() { return bsed.bulk.without(view.text(), p.from, p.to, n, delim) }
+    let start = std.num.max(p.from, p.to - std.num.min(p.to, 1 << 14))
+    let b = bsed.page.Page.new()
+    if try { extend(p, start, p.to, mut b)? } is .Err(_) { return p.from }
+    let end = bsed.bulk.without(b.d.view_of(), 0, b.len, n, delim)
+    if end == 0 || start + b.len < p.to { p.from } else { start + end }
 }
 
 /// What one thread does.

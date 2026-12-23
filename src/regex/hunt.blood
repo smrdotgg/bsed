@@ -348,10 +348,10 @@ priv fn Needle.replace_as(x: Needle, loose: bool, words: simd<u8, 32>, n: u64, e
     i
 }
 
-/// Does what [[Needle.replace]] does everywhere, for `words` that are as long as the text. All that is
-/// copied stays at the same distance then, so that's done without looking, and the words go on top.
+/// Does what [[Needle.replace]] does, for `words` that are as long as the text. All that is copied
+/// stays at the same distance then, so that's done without looking, and the words go on top.
 @overflow(wrap)
-pub fn Needle.cover(x: Needle, words: simd<u8, 32>, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) -> u64 requires from <= to && to <= d.len() {
+pub fn Needle.cover(x: Needle, words: simd<u8, 32>, every: bool, delim: u8, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) -> u64 requires from <= to && to <= d.len() {
     let m = x.text.len()
     if m > STRIDE || x.is_loose || to - from < 2 * STRIDE + m { return from }
     let span = to - from - m
@@ -364,19 +364,43 @@ pub fn Needle.cover(x: Needle, words: simd<u8, 32>, d: [u8], from: u64, to: u64,
         used[i] = 0xFF
     }
     let mine = std.simd.u8x32.from_array(used)
-    let n = lay(d[from..from + span], d[from + x.k1..from + x.k1 + span], d[from + x.k2..from + x.k2 + span], x.text[x.k1], x.text[x.k2], std.simd.u8x32.from_array(own), words & mine, mine, m, mut out.d.slice_mut(base, base + span))
+    let open = false
+    let one = d[from + x.k1..from + x.k1 + span]
+    let two = d[from + x.k2..from + x.k2 + span]
+    let n = if every {
+        lay(d[from..from + span], one, two, x.text[x.k1], x.text[x.k2], std.simd.u8x32.from_array(own), words & mine, mine, m, mut out.d.slice_mut(base, base + span))
+    } else {
+        lay_once(d[from..from + span], one, two, x.text[x.k1], x.text[x.k2], std.simd.u8x32.from_array(own), words & mine, mine, m, delim, mut open, mut out.d.slice_mut(base, base + span))
+    }
     out.len = base + n
-    from + n
+    if !open { return from + n }
+    // The rest of that line stays as it is.
+    let end = std.num.min(std.bytes.find_byte(d, from + n, to, delim) + 1, to)
+    out.push(d, from + n, end)
+    end
 }
 
 /// Copies `d` to `o` with `words` in place of `own`, and says how much. `one` and `two` are what comes
 /// at the places of its rare bytes `a` and `b`. The first `m` bytes count, as `mine` says.
-@inline(never) @overflow(wrap)
+@inline(never)
 priv fn lay(d: [u8], one: [u8], two: [u8], a: u8, b: u8, own: simd<u8, 32>, words: simd<u8, 32>, mine: simd<u8, 32>, m: u64, mut o: [u8]) -> u64 {
+    let open = false
+    lay_as(false, d, one, two, a, b, own, words, mine, m, 0, mut open, mut o)
+}
+
+/// The same, but once in each line. The last one is `open` if what's left of it isn't to be looked at.
+@inline(never)
+priv fn lay_once(d: [u8], one: [u8], two: [u8], a: u8, b: u8, own: simd<u8, 32>, words: simd<u8, 32>, mine: simd<u8, 32>, m: u64, delim: u8, mut open: bool, mut o: [u8]) -> u64 { lay_as(true, d, one, two, a, b, own, words, mine, m, delim, mut open, mut o) }
+
+@inline(always) @overflow(wrap)
+priv fn lay_as(once: bool, d: [u8], one: [u8], two: [u8], a: u8, b: u8, own: simd<u8, 32>, words: simd<u8, 32>, mine: simd<u8, 32>, m: u64, delim: u8, mut open: bool, mut o: [u8]) -> u64 {
     if d.len() < 2 * STRIDE || one.len() != d.len() || two.len() != d.len() || o.len() != d.len() { return 0 }
     let va = std.simd.u8x32.splat(a)
     let vb = std.simd.u8x32.splat(b)
     let zero = std.simd.u8x32.splat(0)
+    let ends = std.simd.u8x32.splat(delim)
+    // Whether to wait for the next line, and its end in this block or a later one.
+    let waits = false
     let end = d.len() - 2 * STRIDE
     std.simd.u8x32.store(std.simd.u8x32.load(d, 0), mut o, 0)
     let j: u64 = 0
@@ -387,16 +411,37 @@ priv fn lay(d: [u8], one: [u8], two: [u8], a: u8, b: u8, own: simd<u8, 32>, word
         std.simd.u8x32.store(std.simd.u8x32.load(d, j + STRIDE), mut o, j + STRIDE)
         let both = (std.simd.u8x32.load(one, j) == va) & (std.simd.u8x32.load(two, j) == vb)
         let mask = both.bitmask()
-        while mask != 0 {
-            let p = j + mask.trailing_zeros().to_u64()
+        if mask == 0 && !(once && waits) {
+            j += STRIDE
+            continue
+        }
+        let stops: u32 = if once { (std.simd.u8x32.load(d, j) == ends).bitmask() } else { 0 }
+        if once && waits {
+            if stops == 0 {
+                j += STRIDE
+                continue
+            }
+            // Hits up to there are none.
+            mask &= ~(stops ^ (stops - 1))
+            waits = false
+        }
+        while mask != 0 && !(once && waits) {
+            let k = mask.trailing_zeros()
+            let p = j + k.to_u64()
             mask &= mask - 1
             let v = std.simd.u8x32.load_slice(d, p)
             if p < done || ((v ^ own) & mine != zero).any() { continue }
             std.simd.u8x32.store_slice((v & ~mine) | words, mut o, p)
             done = p + m
+            if once {
+                let later = (stops >> k) << k
+                waits = later == 0
+                if !waits { mask &= ~(later ^ (later - 1)) }
+            }
         }
         j += STRIDE
     }
+    if once { open = waits }
     std.num.max(j, done)
 }
 

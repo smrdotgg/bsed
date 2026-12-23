@@ -232,6 +232,24 @@ pub fn skip_lines(d: [u8], from: u64, to: u64, n: u64, delim: u8, mut count: u64
     at
 }
 
+/// The end of the lines `d[from..to]` without the last few, if there are more than so many times `by`.
+pub fn whole_groups(d: [u8], from: u64, to: u64, by: u64, delim: u8) -> u64 requires from <= to && to <= d.len() {
+    without(d, from, to, std.bytes.count_byte(d[from..to], delim) % by, delim)
+}
+
+/// The end of the lines `d[from..to]` without the last `n`, or `from` if there are no more.
+pub fn without(d: [u8], from: u64, to: u64, n: u64, delim: u8) -> u64 requires from <= to && to <= d.len() {
+    let end = to
+    for _ in 0..n {
+        if end == from { break }
+        end = match std.bytes.rfind_byte(d[from..end - 1], delim) {
+            .Some(i) => from + i + 1
+            .None => from
+        }
+    }
+    end
+}
+
 /// Goes from one end of a line to the next: `mask` has a bit for each from `base` on that is still
 /// ahead. Everything after `base + STRIDE` hasn't been looked at.
 @derive(Copy)
@@ -333,4 +351,140 @@ pub fn weave(d: [u8], from: u64, to: u64, place: Place, text: [u8], n: u64, deli
     }
     out.len = base + made
     done
+}
+
+/// Adds the lines `d[from..to]` with the first `n` bytes of `text` instead of the end of all but every
+/// `by`th. The first one that keeps its end comes after `left` others.
+pub fn join(d: [u8], from: u64, to: u64, text: [u8], n: u64, by: u64, left: u64, delim: u8, mut out: bsed.page.Page) requires from <= to && to <= d.len() && n <= text.len() {
+    out.reserve(to - from)
+    if n == 1 {
+        let at = out.len
+        out.len += to - from
+        join_all(d[from..to], text[0], by, left, delim, mut out.d.slice_mut(at, at + to - from))
+        return
+    }
+    let ends = Ends.new(from)
+    let copied = from
+    let at = from
+    let k = left
+    loop {
+        if k == 0 {
+            // This one stays.
+            at = ends.pass(d, to, 1, delim)
+            k = by - 1
+            if at >= to { break }
+            continue
+        }
+        let end = ends.pass(d, to, 1, delim)
+        if end <= at { break }
+        out.push(d, copied, end - 1)
+        out.push(text, 0, n)
+        copied = end
+        at = end
+        k -= 1
+    }
+    out.push(d, copied, to)
+}
+
+/// The same where it's one byte for another.
+@inline(never) @overflow(wrap)
+priv fn join_all(s: [u8], b: u8, by: u64, left: u64, delim: u8, mut o: [u8]) {
+    if o.len() != s.len() { return }
+    let k = left
+    let j: u64 = 0
+    if s.len() >= STRIDE {
+        let end = s.len() - STRIDE
+        let ends = std.simd.u8x32.splat(delim)
+        while j <= end {
+            let v = std.simd.u8x32.load(s, j)
+            std.simd.u8x32.store(v, mut o, j)
+            let mask = (v == ends).bitmask()
+            while mask != 0 {
+                if k == 0 { k = by } else { o[j + mask.trailing_zeros().to_u64()] = b }
+                k -= 1
+                mask &= mask - 1
+            }
+            j += STRIDE
+        }
+    }
+    while j < s.len() {
+        o[j] = s[j]
+        if s[j] == delim {
+            if k == 0 { k = by } else { o[j] = b }
+            k -= 1
+        }
+        j += 1
+    }
+}
+
+/// The text of a number with the end of a line, and how many digits it has.
+priv fn digits(n: u64) -> (simd<u8, 32>, u64) {
+    let t: [u8; 32] = [0; 32]
+    let len: u64 = 1
+    let x = n / 10
+    while x > 0 {
+        len += 1
+        x /= 10
+    }
+    t[len] = '\n'
+    x = n
+    for i in 0..len {
+        t[len - 1 - i] = '0' + (x % 10).to_u8()
+        x /= 10
+    }
+    (std.simd.u8x32.from_array(t), len)
+}
+
+/// Adds the numbers from `first` on, one for each of the lines `d[from..to]`, on lines of their own. The
+/// lines come after them if they are to be `shown`. Returns the number after the last.
+@overflow(wrap)
+pub fn number(d: [u8], from: u64, to: u64, first: u64, shown: bool, mut out: bsed.page.Page) -> u64 requires from <= to && to <= d.len() {
+    // A number takes up to 20 digits.
+    let limit = (if shown { to - from } else { 0 }) + std.bytes.count_byte(d[from..to], '\n') * 21 + 3 * STRIDE
+    out.reserve(limit)
+    let base = out.len
+    let o = out.d.slice_mut(base, base + limit)
+    let most = o.len() - 2 * STRIDE
+    let ends = std.simd.u8x32.splat('\n')
+    let n = first
+    let last = (n % 10).to_u8()
+    let (words, len) = digits(n)
+    let lines = Ends.new(from)
+    let i = from
+    let w: u64 = 0
+    while i < to && w <= most {
+        std.simd.u8x32.store_slice(words, mut o, w)
+        o[w + len - 1] = '0' + last
+        w += len + 1
+        n += 1
+        last += 1
+        if last == 10 {
+            last = 0
+            let (next, size) = digits(n)
+            words = next
+            len = size
+        }
+        if !shown {
+            i = lines.pass(d, to, 1, '\n')
+            continue
+        }
+        while i < to && w <= most {
+            if i + STRIDE > d.len() {
+                o[w] = d[i]
+                i += 1
+                w += 1
+                if d[i - 1] == '\n' { break }
+                continue
+            }
+            let v = std.simd.u8x32.load_slice(d, i)
+            std.simd.u8x32.store_slice(v, mut o, w)
+            let mask = (v == ends).bitmask()
+            let k = if mask == 0 { STRIDE } else { mask.trailing_zeros().to_u64() + 1 }
+            i += k
+            w += k
+            if mask != 0 { break }
+        }
+    }
+    out.len = base + w
+    n
 }

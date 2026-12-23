@@ -535,11 +535,15 @@ priv fn Machine.glide(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed
             if m.dull > 3 { m.pause = n + (1u64 << m.dull) }
             if end == at { return }
         }
+        if m.plan.group > 1 {
+            end = bsed.bulk.whole_groups(m.input.d.view_of(), at, end, m.plan.group, m.o.delim)
+            if end == at { return }
+        }
         let count: u64 = 0
         if m.plan.until != NOWHERE { end = bsed.bulk.skip_lines(m.input.d.view_of(), at, end, m.plan.until - n + 1, m.o.delim, mut count) } else if m.counts {
             count = std.bytes.count_byte(m.input.d.view_range(at, end), m.o.delim)
         }
-        m.tools.line = n
+        m.tools.line = if m.plan.group > 1 { 1 } else { n }
         let changed = bsed.flow.run(mut m.plan.stages, mut m.s.regexes, mut m.ranges, mut m.tools, m.input.d.view_of(), at, end, mut m.front, mut m.back)
         if !changed || m.front.len > 0 {
             m.end_line()?
@@ -572,7 +576,8 @@ priv fn Machine.share(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed
     let .Some((from, to)) = m.input.rest(m.plan.minds_last, bsed.crew.LEAST) else { return }
     let part = bsed.crew.Part { raw: m.input.raw, from, to }
     if try { m.streams[m.main].flush()? } is .Err(b) { return fail b.fault() }
-    match try { bsed.crew.run(part, m.plan.stages, m.s.regexes, mut m.ranges, m.tools, m.streams[m.main].raw, m.counts, if m.plan.has_steps { m.input.line + 1 } else { 0 })? } {
+    let line = if m.plan.group > 1 { 1 } else if m.plan.has_steps { m.input.line + 1 } else { 0 }
+    match try { bsed.crew.run(part, m.plan.stages, m.s.regexes, mut m.ranges, m.tools, m.streams[m.main].raw, m.counts, line, m.plan.group)? } {
         .Ok(r) => m.input.skip_to(r.at, r.lines)
         .Err(t) => return fail if t.reading { m.unreadable(t.errno) } else { m.streams[m.main].broken(t.errno) }
     }
