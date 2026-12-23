@@ -25,7 +25,7 @@ All commands and options of GNU sed 4.9 are there: `-E`, `-i`, `-n`, `-s`, `-u`,
 Every push is tested on Linux x64 and arm64:
 
 - the tests of GNU sed 4.9
-- 4795 command lines, compared with what GNU sed did
+- 4816 command lines, compared with what GNU sed did
 - thousands of random scripts and inputs, compared with GNU sed on the same machine
 
 What differs, all of it on purpose:
@@ -41,7 +41,7 @@ What differs, all of it on purpose:
 ```sh
 blood test                    # unit tests
 tests/gnu.sh ./bsed           # the tests of GNU sed
-tests/cases.py ./bsed         # what GNU sed did with 4795 command lines
+tests/cases.py ./bsed         # what GNU sed did with 4816 command lines
 tests/fuzz.py --ours ./bsed   # random scripts, against the system's GNU sed
 ```
 

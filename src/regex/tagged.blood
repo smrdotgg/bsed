@@ -302,14 +302,25 @@ priv fn Tagged.has_ways(t: Tagged, i: u64, ways: Vec<Way>) -> bool {
 /// The best way that ends here if `next` comes next.
 priv fn Tagged.find_hit(mut t: Tagged, n: bsed.nfa.Nfa, prev: bsed.nfa.Side, next: bsed.nfa.Side, ways: Vec<Way>) -> Hit {
     t.begin()
+    let best = NO_HIT
+    let exit = std.u32.MAX
     for w in ways {
-        if w.item == 0 { return Hit { row: w.row, due: w.due } }
-        if w.item >= TAIL || n.states[w.item.to_u64()].op != .Assert { continue }
-        let more: Vec<Way> = []
-        t.reach(n, w.item, prev, .Some(next), w.row, w.due, NO_MARKS, mut more)
-        for v in more { if v.item == 0 { return Hit { row: v.row, due: v.due } } }
+        if w.item >= TAIL { continue }
+        let more: Vec<Way> = [w]
+        if n.states[w.item.to_u64()].op == .Assert {
+            more.clear()
+            t.reach(n, w.item, prev, .Some(next), w.row, w.due, NO_MARKS, mut more)
+        }
+        for v in more {
+            let s = n.states[v.item.to_u64()]
+            if (s.op == .Match || s.op == .Exit) && s.arg < exit {
+                best = Hit { row: v.row, due: v.due }
+                exit = s.arg
+            }
+        }
+        if exit == 0 { break }
     }
-    NO_HIT
+    best
 }
 
 /// What the table says for going to state `i`.
@@ -380,6 +391,10 @@ priv fn follow(t: [u32], c: [u8; 256], d: [u8], mut i: u64, end: u64, mut state:
     state = s
     y
 }
+
+/// What `b` is to a condition next to it.
+@inline(always)
+pub fn Tagged.side_of(t: Tagged, b: u8) -> bsed.nfa.Side { t.a.side_of(b) }
 
 /// Finds the end of the longest match that starts at `from`, as [[bsed.auto.Auto.longest]] does, and
 /// fills `groups` with where each group starts and ends.

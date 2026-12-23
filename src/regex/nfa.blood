@@ -19,6 +19,9 @@ pub enum Op {
     Assert
     /// Takes what group `arg` took.
     Back
+    /// Leads to the match, right behind a condition. Of the ways to end a match at some place, the
+    /// C library takes one without a condition there, or else one with the lowest `arg`.
+    Exit
     /// The pattern has matched.
     Match
 }
@@ -40,6 +43,8 @@ pub struct Nfa {
     pub has_maybe: bool
     /// Some loop can go round without taking anything.
     pub has_rounds: bool
+    /// The highest number of an `Exit`, if there are any.
+    pub exits: u32
     /// States that lead to each state without taking anything: `before[bounds[s]..bounds[s + 1]]`.
     pub before: Vec<u32>
     pub bounds: Vec<u32>
@@ -60,9 +65,10 @@ pub fn build(p: bsed.syntax.Pattern, multiline: bool, newline: u8) -> Option<Nfa
     if b.states.len() > MAX_STATES { return .None }
     let n = Nfa {
         states: b.states, start, sets: p.sets.clone(), groups: p.groups, multiline, newline,
-        has_conditions: b.has_conditions, has_maybe: b.has_maybe, has_rounds: b.has_rounds, before: [], bounds: [], takers: [], taker_bounds: [],
+        has_conditions: b.has_conditions, has_maybe: b.has_maybe, has_rounds: b.has_rounds, exits: 0, before: [], bounds: [], takers: [], taker_bounds: [],
     }
     n.reverse()
+    if n.has_conditions && n.split_exits() { n.reverse() }
     .Some(n)
 }
 
@@ -72,7 +78,7 @@ priv fn Builder.push(mut b: Builder, op: Op, arg: u32, next: u32, alt: u32) -> u
 }
 
 /// Adds what matches node `x` and then goes to `next`, and returns where it starts. `maybe` is for
-/// a group that is all of something optional.
+/// a group that is all of something optional. What comes later in the pattern is added first.
 priv fn Builder.emit(mut b: Builder, p: bsed.syntax.Pattern, x: u32, next: u32, maybe: bool) -> u32 {
     if b.states.len() > MAX_STATES { return next }
     let n = p.nodes[x.to_u64()]
@@ -95,12 +101,15 @@ priv fn Builder.emit(mut b: Builder, p: bsed.syntax.Pattern, x: u32, next: u32, 
             to
         }
         .Alt => {
-            // ((a|b)|c), as the C library has it.
-            let to = b.emit(p, n.kids[0], next, false)
-            for i in 1..n.kids.len() {
-                let other = b.emit(p, n.kids[i], next, false)
-                to = b.push(.Split, 0, to, other)
+            let starts: Vec<u32> = []
+            let i = n.kids.len()
+            while i > 0 {
+                i -= 1
+                starts.push(b.emit(p, n.kids[i], next, false))
             }
+            // ((a|b)|c), as the C library has it.
+            let to = starts[n.kids.len() - 1]
+            for k in 1..n.kids.len() { to = b.push(.Split, 0, to, starts[n.kids.len() - 1 - k]) }
             to
         }
         .Group => {
@@ -150,6 +159,94 @@ priv fn Builder.emit(mut b: Builder, p: bsed.syntax.Pattern, x: u32, next: u32, 
             to
         }
     }
+}
+
+/// How many states at the end of a pattern can be told apart by the conditions before them.
+const MOST_ENDS: u64 = 1000
+
+/// Gives the ways to the end that come by a condition states of their own, if there are also others.
+/// True if it did.
+priv fn Nfa.split_exits(mut n: Nfa) -> bool {
+    // What gets to the end without taking anything more.
+    let ends: Vec<bool> = Vec.filled(n.states.len(), false)
+    let queue: Vec<u32> = [0]
+    let count: u64 = 0
+    let some = false
+    ends[0] = true
+    while queue.try_pop() is .Some(x) {
+        count += 1
+        if n.states[x.to_u64()].op == .Assert { some = true }
+        for i in n.bounds[x.to_u64()]..n.bounds[x.to_u64() + 1] {
+            let y = n.before[i.to_u64()]
+            if ends[y.to_u64()] { continue }
+            ends[y.to_u64()] = true
+            queue.push(y)
+        }
+    }
+    if !some || count > MOST_ENDS || !n.has_choice(ends) { return false }
+    let old = n.states.clone()
+    for a in 0..old.len() {
+        // From the start of the pattern on.
+        let x = old.len() - 1 - a
+        let s = old[x]
+        if s.op != .Assert || !ends[s.next.to_u64()] || n.states.len() > MAX_STATES { continue }
+        let known: Map<u64, u32> = Map.new()
+        n.states[x].next = n.copy_end(old, ends, s.next, 1u32 << s.arg, mut known)
+    }
+    true
+}
+
+/// Whether there are ways to the end that come by different conditions, or by none.
+priv fn Nfa.has_choice(n: Nfa, ends: Vec<bool>) -> bool {
+    let seen: Map<u64, bool> = Map.new()
+    let queue: Vec<(u32, u32)> = []
+    for x in 0..n.states.len() {
+        if ends[x] && (x == n.start.to_u64() || n.taker_bounds[x] < n.taker_bounds[x + 1]) { queue.push((x.to_u32(), 0)) }
+    }
+    let first: Option<u32> = .None
+    while queue.try_pop() is .Some((x, passed)) {
+        if !ends[x.to_u64()] || seen.lookup(x.to_u64() << 32 | passed.to_u64()) is .Some(_) { continue }
+        seen.insert(x.to_u64() << 32 | passed.to_u64(), true)
+        let s = n.states[x.to_u64()]
+        match s.op {
+            .Match => {
+                if first is .Some(f) && f != passed { return true }
+                first = .Some(passed)
+            }
+            .Split => {
+                queue.push((s.alt, passed))
+                queue.push((s.next, passed))
+            }
+            .Assert => queue.push((s.next, passed | 1u32 << s.arg))
+            .Open | .Close | .CloseMaybe | .Exit => queue.push((s.next, passed))
+            .Byte | .Set | .Back => {}
+        }
+    }
+    false
+}
+
+/// Copies the way from `x` to the end for having passed the conditions `passed`.
+priv fn Nfa.copy_end(mut n: Nfa, old: Vec<State>, ends: Vec<bool>, x: u32, passed: u32, mut known: Map<u64, u32>) -> u32 {
+    if !ends[x.to_u64()] { return x }
+    let key = x.to_u64() << 32 | passed.to_u64()
+    if known.lookup(key) is .Some(y) { return y }
+    let s = old[x.to_u64()]
+    if s.takes() { return x }
+    let made = n.states.len().to_u32()
+    known.insert(key, made)
+    n.states.push(s)
+    if s.op == .Match {
+        n.exits += 1
+        n.states[made.to_u64()] = State { op: .Exit, arg: n.exits, next: 0, alt: 0 }
+        return made
+    }
+    let next = n.copy_end(old, ends, s.next, if s.op == .Assert { passed | 1u32 << s.arg } else { passed }, mut known)
+    n.states[made.to_u64()].next = next
+    if s.op == .Split {
+        let alt = n.copy_end(old, ends, s.alt, passed, mut known)
+        n.states[made.to_u64()].alt = alt
+    }
+    made
 }
 
 /// Whether node `x` can match without taking anything.

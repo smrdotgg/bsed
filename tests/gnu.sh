@@ -11,7 +11,8 @@
 #   LIMIT  seconds one test may take (120)
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-exe=$(realpath "$1"); shift
+exe=$(realpath -- "$1"); shift
+[ -x "$exe" ] || { echo "$exe: not a program" >&2; exit 2; }
 version=4.9
 sum=6e226b732e1cd739464ad6862bd1a1aba42d7982922da7a53519631d24975181
 cache=${CACHE:-$here/../build/gnu}

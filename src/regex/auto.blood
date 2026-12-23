@@ -9,7 +9,7 @@
 /// only for characters that texts really have.
 namespace bsed.auto
 
-/// Table entries. Below `SURE` an entry is where the next state's row starts.
+/// Table entries. Below `LAST` an entry is where the next state's row starts.
 pub const DEAD: u32 = 0x8000_0000
 /// Whether a byte is part of a word depends on others.
 pub const STRANGE: u32 = 0x8000_0001
@@ -18,7 +18,9 @@ const UNKNOWN: u32 = 0xFFFF_FFFF
 pub const PERHAPS: u32 = 0x4000_0000
 /// There is a match here.
 pub const SURE: u32 = 0x2000_0000
-pub const ROW: u32 = 0x1FFF_FFFF
+/// There is a match if this is an edge, and not otherwise.
+const LAST: u32 = 0x1000_0000
+pub const ROW: u32 = 0x0FFF_FFFF
 
 /// Items at least this big are tails.
 const TAIL: u32 = 1 << 24
@@ -107,13 +109,20 @@ pub fn Auto.prepare(mut a: Auto, n: bsed.nfa.Nfa, l: bsed.locale.Locale, wordy: 
     a.bounds.push(0)
     a.seen = Vec.filled(n.states.len(), 0)
     if n.has_conditions {
-        for b in 0..256u64 {
-            let one: [u8; 1] = [b.to_u8()]
-            if b == n.newline.to_u64() { a.sides[b] = .Newline } else if wordy && l.is_word(l.char_at(one, 0, 1).code) { a.sides[b] = .Word }
-        }
+        a.sides = sides_of(n, l, wordy)
         if edge < 256 { a.sides[edge.to_u64()] = .Edge }
     }
     a.classify(n)
+}
+
+/// What each byte is next to a condition, as far as that is up to the byte.
+pub fn sides_of(n: bsed.nfa.Nfa, l: bsed.locale.Locale, wordy: bool) -> [bsed.nfa.Side; 256] needs { bsed.locale.C } {
+    let out: [bsed.nfa.Side; 256] = [.Other; 256]
+    for b in 0..256u64 {
+        let one: [u8; 1] = [b.to_u8()]
+        if b == n.newline.to_u64() { out[b] = .Newline } else if wordy && l.is_word(l.char_at(one, 0, 1).code) { out[b] = .Word }
+    }
+    out
 }
 
 /// Bytes that every state treats alike share a column.
@@ -187,7 +196,7 @@ pub fn Auto.side_of(a: Auto, b: u8) -> bsed.nfa.Side { a.sides[b.to_u64()] }
 
 @inline(always)
 pub fn Auto.is_hit(a: Auto, s: u32, side: bsed.nfa.Side) -> bool {
-    s & SURE != 0 || (s & PERHAPS != 0 && a.hits[((s & ROW) >> a.shift).to_u64()] >> index_of(side).to_u8() & 1 == 1)
+    s & SURE != 0 || (s & (PERHAPS | LAST) != 0 && a.hits[((s & ROW) >> a.shift).to_u64()] >> index_of(side).to_u8() & 1 == 1)
 }
 
 /// The state before anything is read, given what is on the other side.
@@ -278,7 +287,7 @@ priv fn Auto.reach(mut a: Auto, n: bsed.nfa.Nfa, x: u32, prev: bsed.nfa.Side, ne
                 a.stack.push(s.alt)
                 a.stack.push(s.next)
             }
-            .Open | .Close | .CloseMaybe => a.stack.push(s.next)
+            .Open | .Close | .CloseMaybe | .Exit => a.stack.push(s.next)
             .Assert => {
                 match next {
                     .Some(k) => if bsed.nfa.holds(s.arg, prev, k, n.multiline) { a.stack.push(s.next) }
@@ -457,7 +466,7 @@ priv fn Auto.same_items(a: Auto, i: u64) -> bool {
 /// What the table says for going to state `i`.
 priv fn Auto.entry(a: Auto, i: u32) -> u32 {
     let h = a.hits[i.to_u64()]
-    (i << a.shift) | (if h == 15 { SURE } else if h != 0 { PERHAPS } else { 0 })
+    (i << a.shift) | (if h == 15 { SURE } else if h == 1 { LAST } else if h != 0 { PERHAPS } else { 0 })
 }
 
 priv fn Auto.find_hits(mut a: Auto, n: bsed.nfa.Nfa, s: u64, side: bsed.nfa.Side) -> u8 {
@@ -533,7 +542,7 @@ pub fn Auto.longest(mut a: Auto, n: bsed.nfa.Nfa, d: [u8], from: u64, end: u64, 
         if y >= SURE && a.is_hit(y, if i < end { a.side_of(d[i]) } else { .Edge }) { last = i }
     }
     a.reach = i
-    last
+    if s & LAST != 0 && (i == end || d[i].to_u32() == a.edge) { i } else { last }
 }
 
 /// Where the first match to end does so, at `from` or later, for an automaton that floats and
@@ -542,7 +551,7 @@ pub fn Auto.first_end(mut a: Auto, n: bsed.nfa.Nfa, d: [u8], from: u64, end: u64
     a.tidy()
     let s = a.start(n, prev)
     let i = from
-    if s >= SURE && i < end && a.is_hit(s, a.side_of(d[i])) { return i }
+    if s >= LAST && i < end && a.is_hit(s, a.side_of(d[i])) { return i }
     while i < end {
         let y = follow_first(a.table.view_of(), a.classes, d, mut i, end, mut s)
         if i >= end { break }
@@ -561,7 +570,7 @@ pub fn Auto.first_end(mut a: Auto, n: bsed.nfa.Nfa, d: [u8], from: u64, end: u64
         if y == STRANGE { return i }
         i += 1
         s = y
-        if y >= SURE && y < DEAD && i < end && a.is_hit(y, a.side_of(d[i])) { return i }
+        if y >= LAST && y < DEAD && i < end && a.is_hit(y, a.side_of(d[i])) { return i }
     }
     NOWHERE
 }
@@ -574,7 +583,7 @@ priv fn follow_first(t: [u32], c: [u8; 256], d: [u8], mut i: u64, end: u64, mut 
     let y = s
     while at < end {
         y = t[(s & ROW).to_u64() + c[d[at].to_u64()].to_u64()]
-        if y >= SURE { break }
+        if y >= LAST { break }
         s = y
         at += 1
     }
@@ -600,7 +609,7 @@ pub fn Auto.earliest(mut a: Auto, n: bsed.nfa.Nfa, d: [u8], lo: u64, hi: u64, fr
         s = y
         if y >= SURE && a.is_hit(y, if i > lo { a.side_of(d[i - 1]) } else { .Edge }) { best = i }
     }
-    best
+    if s & LAST != 0 && i == lo { lo } else { best }
 }
 
 /// Marks every position from `from` to `hi` where a match starts, for an automaton that floats and
@@ -614,7 +623,7 @@ pub fn Auto.mark(mut a: Auto, n: bsed.nfa.Nfa, d: [u8], lo: u64, hi: u64, from: 
     let s = a.start(n, .Edge)
     let i = hi
     loop {
-        if s >= SURE && a.is_hit(s, if i > lo { a.side_of(d[i - 1]) } else { .Edge }) { marks[(i - lo) / 64] |= 1u64 << ((i - lo) % 64) }
+        if s >= LAST && a.is_hit(s, if i > lo { a.side_of(d[i - 1]) } else { .Edge }) { marks[(i - lo) / 64] |= 1u64 << ((i - lo) % 64) }
         if i == from { break }
         let y = a.table[(s & ROW).to_u64() + a.classes[d[i - 1].to_u64()].to_u64()]
         if y == UNKNOWN { y = a.step(n, s, d[i - 1]) }

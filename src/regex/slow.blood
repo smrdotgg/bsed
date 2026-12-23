@@ -42,9 +42,10 @@ priv fn side_of(l: bsed.locale.Locale, newline: u8, c: u32) -> bsed.nfa.Side nee
 pub fn Slow.find(mut m: Slow, n: bsed.nfa.Nfa, l: bsed.locale.Locale, fold: bool, d: [u8], lo: u64, hi: u64, from: u64, has_back: bool, mut groups: Vec<u64>) -> bool needs { bsed.locale.C } {
     let at = from
     loop {
-        let end = m.run(n, l, fold, d, lo, hi, at, .None, has_back, mut groups)
+        let exit: u32 = 0
+        let end = m.run(n, l, fold, d, lo, hi, at, .None, has_back, mut exit, mut groups)
         if end != bsed.auto.NOWHERE {
-            let _ = m.run(n, l, fold, d, lo, hi, at, .Some(end), has_back, mut groups)
+            let _ = m.run(n, l, fold, d, lo, hi, at, .Some(end), has_back, mut exit, mut groups)
             return true
         }
         if at >= hi { return false }
@@ -52,9 +53,10 @@ pub fn Slow.find(mut m: Slow, n: bsed.nfa.Nfa, l: bsed.locale.Locale, fold: bool
     }
 }
 
-/// Tries every way from `from`. Without `want`, returns the farthest end. With it, stops at the
-/// first way that ends there and leaves its groups.
-priv fn Slow.run(mut m: Slow, n: bsed.nfa.Nfa, l: bsed.locale.Locale, fold: bool, d: [u8], lo: u64, hi: u64, from: u64, want: Option<u64>, has_back: bool, mut groups: Vec<u64>) -> u64 needs { bsed.locale.C } {
+/// Tries every way from `from`. Without `want`, returns the farthest end, and leaves the best exit
+/// there in `exit`. With it, stops at the first way that ends there by that exit and leaves its
+/// groups.
+priv fn Slow.run(mut m: Slow, n: bsed.nfa.Nfa, l: bsed.locale.Locale, fold: bool, d: [u8], lo: u64, hi: u64, from: u64, want: Option<u64>, has_back: bool, mut exit: u32, mut groups: Vec<u64>) -> u64 needs { bsed.locale.C } {
     let best = bsed.auto.NOWHERE
     let count = n.states.len()
     m.ways.clear()
@@ -85,17 +87,18 @@ priv fn Slow.run(mut m: Slow, n: bsed.nfa.Nfa, l: bsed.locale.Locale, fold: bool
         if alive {
             let s = n.states[x.to_u64()]
             match s.op {
-                .Match => {
+                .Match | .Exit => {
                     if want is .Some(e) {
-                        if i == e {
+                        if i == e && s.arg == exit {
                             groups[0] = from
                             groups[1] = i
                             return i
                         }
-                    } else if best == bsed.auto.NOWHERE || i > best {
+                    } else if best == bsed.auto.NOWHERE || i > best || (i == best && s.arg < exit) {
                         best = i
+                        exit = s.arg
                         // Nothing ends later than the text.
-                        if i == hi { return best }
+                        if i == hi && exit == 0 { return best }
                     }
                     alive = false
                 }

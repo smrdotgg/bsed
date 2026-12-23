@@ -91,7 +91,7 @@ pub struct Machine {
 
 const NOWHERE: u64 = std.u64.MAX
 
-pub fn Machine.new(move o: Options, move s: bsed.script.Script, files: Vec<std.bytes.Bytes>, l: bsed.locale.Locale, program: std.bytes.Bytes) -> Machine {
+pub fn Machine.new(move o: Options, move s: bsed.script.Script, files: Vec<std.bytes.Bytes>, l: bsed.locale.Locale, program: std.bytes.Bytes) -> Machine needs { bsed.locale.C } {
     let separate = o.separate || o.in_place.is_some()
     let input = bsed.input.Input.new(files, separate, o.delim, o.unbuffered)
     let readers: Vec<Option<bsed.input.Input>> = []
@@ -266,7 +266,7 @@ priv fn Machine.glide(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed
         let n = m.input.line + 1
         if n > m.plan.until || m.tools.settled {
             m.tools.settled = false
-            m.plan = bsed.plan.make(m.s, m.ranges, m.o.quiet, m.o.delim, n)
+            m.plan = bsed.plan.make(m.s, m.tools, m.ranges, m.o.quiet, m.o.delim, n)
         }
         if !m.plan.good { return }
         if m.shared != m.input.next && m.plan.is_free && m.plan.until == NOWHERE {

@@ -44,6 +44,12 @@ pub struct Needle {
     pub odds: u64
 }
 
+/// One that finds nothing, for patterns that have no such text.
+pub fn Needle.none() -> Needle { Needle { text: [], k1: 0, k2: 0, head: 0, bits: 0, odds: std.u64.MAX } }
+
+@inline(always)
+pub fn Needle.is_some(n: Needle) -> bool { !n.text.is_empty() }
+
 pub fn Needle.new(text: [u8]) -> Needle requires text.len() > 0 {
     let m = text.len()
     let k1: u64 = 0
@@ -131,15 +137,31 @@ pub struct Sieve {
     hi: [simd<u8, 32>; 3]
     /// How often it finds something, in a million bytes.
     pub odds: u64
+    /// Of the first set, `block` finds exactly the bytes that are in it.
+    is_exact: bool
 }
 
-/// Of `sets`, uses as many as are useful. None if there aren't any.
-pub fn Sieve.new(sets: Vec<[u64; 4]>) -> Option<Sieve> {
+/// One without any sets, for patterns that have none to offer.
+pub fn Sieve.none() -> Sieve {
     let zero = std.simd.u8x32.splat(0)
-    let s = Sieve { count: 0, sets: [[0; 4]; 3], lo: [zero; 3], hi: [zero; 3], odds: 1_000_000 }
+    Sieve { count: 0, sets: [[0; 4]; 3], lo: [zero; 3], hi: [zero; 3], odds: std.u64.MAX, is_exact: false }
+}
+
+@inline(always)
+pub fn Sieve.is_some(s: Sieve) -> bool { s.count > 0 }
+
+/// Of `sets`, uses as many as are useful.
+pub fn Sieve.new(sets: Vec<[u64; 4]>) -> Sieve {
+    let s = Sieve.none()
+    if sets.is_empty() { return s }
+    s.odds = 1_000_000
     for set in sets {
         if s.count == 3 { break }
         let (lo, hi) = nibbles(set)
+        if s.count == 0 {
+            s.is_exact = true
+            for b in 0..256u64 { if (lo[b & 15] & hi[b >> 4] != 0) != has(set, b.to_u8()) { s.is_exact = false } }
+        }
         s.sets[s.count] = set
         s.lo[s.count] = std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(lo))
         s.hi[s.count] = std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(hi))
@@ -148,7 +170,7 @@ pub fn Sieve.new(sets: Vec<[u64; 4]>) -> Option<Sieve> {
         for b in 0..256u64 { if has(set, b.to_u8()) { part += share(b.to_u8()) } }
         s.odds = s.odds * std.num.min(part, 1000) / 1000
     }
-    if s.count == 0 { .None } else { .Some(s) }
+    s
 }
 
 @inline(always)
@@ -230,3 +252,56 @@ pub fn Sieve.next(s: Sieve, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64 r
         return to
     }
 }
+
+/// Finds the next run of bytes of the only set, and where it ends.
+@overflow(wrap)
+pub fn Sieve.next_run(s: Sieve, d: [u8], from: u64, to: u64, mut c: Cursor, mut end: u64) -> u64 requires from <= to && to <= d.len() {
+    if !s.is_exact {
+        let p = s.next(d, from, to, mut c)
+        end = p
+        while end < to && has(s.sets[0], d[end]) { end += 1 }
+        return p
+    }
+    let base = c.base
+    let mask: u32 = 0
+    if from - base < STRIDE { mask = c.mask & (std.u32.MAX << (from - base).to_u32()) } else {
+        base = from
+        if base + STRIDE + 2 <= d.len() { mask = s.block(d, base) }
+    }
+    while mask == 0 && base + STRIDE + 2 <= d.len() {
+        base += STRIDE
+        if base >= to { return to }
+        if base + STRIDE + 2 <= d.len() { mask = s.block(d, base) }
+    }
+    if mask == 0 {
+        // Close to the end of the buffer.
+        c.base = FAR
+        let p = std.num.max(base, from)
+        while p < to && !has(s.sets[0], d[p]) { p += 1 }
+        end = p
+        while end < to && has(s.sets[0], d[end]) { end += 1 }
+        return p
+    }
+    let off = mask.trailing_zeros()
+    let p = base + off.to_u64()
+    if p >= to { return to }
+    let rest = ~mask >> off
+    while rest == 0 {
+        base += STRIDE
+        if base + STRIDE + 2 > d.len() {
+            c.base = FAR
+            end = base
+            while end < to && has(s.sets[0], d[end]) { end += 1 }
+            return p
+        }
+        mask = s.block(d, base)
+        rest = ~mask
+        off = 0
+    }
+    end = std.num.min(base + (off + rest.trailing_zeros()).to_u64(), to)
+    c.base = base
+    c.mask = mask
+    p
+}
+
+pub fn holds(set: [u64; 4], b: u8) -> bool { has(set, b) }

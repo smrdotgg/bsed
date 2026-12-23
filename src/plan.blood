@@ -69,7 +69,7 @@ priv struct Planner {
 }
 
 /// Finds out what to do from line `line` on.
-pub fn make(s: bsed.script.Script, ranges: Vec<bsed.script.Range>, quiet: bool, delim: u8, line: u64) -> Plan {
+pub fn make(s: bsed.script.Script, t: bsed.flow.Tools, ranges: Vec<bsed.script.Range>, quiet: bool, delim: u8, line: u64) -> Plan {
     let p = Planner { line, until: FOREVER, quiet, minds_last: false, is_free: true, broken: false, last: bsed.script.AGAIN, printer: FOREVER, holds_nothing: true }
     let printers: u64 = 0
     for i in 0..s.commands.len() {
@@ -83,7 +83,7 @@ pub fn make(s: bsed.script.Script, ranges: Vec<bsed.script.Range>, quiet: bool, 
     let stages: Vec<bsed.flow.Stage> = []
     let good = printers < 2
     if good {
-        match p.visit(s, ranges, delim, 0, s.commands.len(), mut stages) {
+        match p.visit(s, t, ranges, delim, 0, s.commands.len(), mut stages) {
             // Whatever would print is out of reach.
             .Some(over) => if quiet && !over { stages.push(bsed.flow.Stage.new(.Cut)) }
             .None => good = false
@@ -192,9 +192,22 @@ priv fn Planner.guard(mut p: Planner, s: bsed.script.Script, i: u64, mut g: bsed
     .Some(())
 }
 
+/// Adds a stage that replaces bytes, or has the one before do it too.
+priv fn add_map(mut out: Vec<bsed.flow.Stage>, move g: bsed.flow.Stage) {
+    if g.guard == bsed.flow.ALL && !g.table.is_empty() && out.len() > 0 {
+        let k = out.len() - 1
+        if out[k].act == .Map && out[k].guard == bsed.flow.ALL && !out[k].table.is_empty() {
+            let both = out[k].table[0].then(g.table[0])
+            out[k].table = [move both]
+            return
+        }
+    }
+    out.push(move g)
+}
+
 /// Adds stages for the commands from `from` to `to`. True if none after them matter. None if it
 /// can't be done.
-priv fn Planner.visit(mut p: Planner, s: bsed.script.Script, ranges: Vec<bsed.script.Range>, delim: u8, from: u64, to: u64, mut out: Vec<bsed.flow.Stage>) -> Option<bool> {
+priv fn Planner.visit(mut p: Planner, s: bsed.script.Script, t: bsed.flow.Tools, ranges: Vec<bsed.script.Range>, delim: u8, from: u64, to: u64, mut out: Vec<bsed.flow.Stage>) -> Option<bool> {
     let i = from
     while i < to {
         let c = s.commands[i]
@@ -225,7 +238,7 @@ priv fn Planner.visit(mut p: Planner, s: bsed.script.Script, ranges: Vec<bsed.sc
                     i += 1
                     continue
                 }
-                let _ = p.visit(s, ranges, delim, i + 1, c.target, mut g.inner)?
+                let _ = p.visit(s, t, ranges, delim, i + 1, c.target, mut g.inner)?
                 if p.last != guard || g.is_range { p.last = bsed.script.AGAIN }
                 if !g.inner.is_empty() { out.push(move g) }
                 i = c.target
@@ -245,7 +258,7 @@ priv fn Planner.visit(mut p: Planner, s: bsed.script.Script, ranges: Vec<bsed.sc
                     continue
                 }
                 g.negated = !g.negated
-                let _ = p.visit(s, ranges, delim, i + 1, c.target, mut g.inner)?
+                let _ = p.visit(s, t, ranges, delim, i + 1, c.target, mut g.inner)?
                 if p.last != guard || g.is_range { p.last = bsed.script.AGAIN }
                 if !g.inner.is_empty() { out.push(move g) }
                 i = c.target
@@ -265,7 +278,11 @@ priv fn Planner.visit(mut p: Planner, s: bsed.script.Script, ranges: Vec<bsed.sc
                 if r != guard || g.is_range { p.last = if truth == .Yes { r } else { bsed.script.AGAIN } }
                 for q in e.parts { if bsed.bulk.has(q.text.view_of(), delim) { p.broken = true } }
                 if e.print != .No && !p.quiet { p.broken = true }
-                out.push(move g)
+                if e.print == .No && s.regexes[r.to_u64()].fixed() is .Some(x) && t.swap_for(c.which, x) is .Some(y) {
+                    g.act = .Map
+                    g.table.push(y)
+                    add_map(mut out, move g)
+                } else { out.push(move g) }
                 if prints { return if p.is_over(s, ranges, i + 1) { .Some(true) } else { .None } }
             }
             'y' => {
@@ -275,7 +292,8 @@ priv fn Planner.visit(mut p: Planner, s: bsed.script.Script, ranges: Vec<bsed.sc
                 let m = s.maps[c.which]
                 for b in 0..256u64 { if m.bytes[b] == delim && b != delim { p.broken = true } }
                 for (_, new) in m.wide { if bsed.bulk.has(new.view_of(), delim) { return .None } }
-                out.push(move g)
+                if m.wide.is_empty() { g.table.push(t.tables[c.which].clone()) }
+                add_map(mut out, move g)
             }
             'd' => {
                 if p.broken { return .None }

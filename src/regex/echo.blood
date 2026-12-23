@@ -1,0 +1,325 @@
+/// Back references in texts where every byte is a character.
+///
+/// No automaton can tell whether something comes again, so this tries one way after another. It
+/// takes characters of one set in a row as a whole, and only notes what changes about groups.
+namespace bsed.echo
+
+const NOWHERE: u64 = std.u64.MAX
+/// No byte in particular.
+const ANY: u32 = 256
+
+@derive(Copy, Eq)
+priv enum Op {
+    Byte
+    Set
+    Split
+    /// As many of a set as there are, and then `alt`.
+    Loop
+    Open
+    Close
+    Assert
+    Back
+    Match
+}
+
+/// A state of the graph. `then` is the only byte that can follow a loop, or `ANY`.
+@derive(Copy)
+priv struct Code { op: Op, arg: u32, next: u32, alt: u32, then: u32 }
+
+/// A way left to try: any position from `at` down to `low`.
+@derive(Copy)
+priv struct Way { state: u32, then: u32, at: u64, low: u64, trail: u64 }
+
+/// What a slot had in it before.
+@derive(Copy)
+priv struct Old { slot: u64, value: u64 }
+
+pub struct Echo {
+    pub ready: bool
+    /// It can be used for the pattern.
+    pub fits: bool
+    code: Vec<Code>
+    sets: Vec<[u64; 4]>
+    sides: [bsed.nfa.Side; 256]
+    /// Bytes with the same number are the same to a back reference.
+    fold: [u8; 256]
+    folds: bool
+    /// The bytes at these offsets of every match are the same.
+    first: u64
+    second: u64
+    ways: Vec<Way>
+    trail: Vec<Old>
+    slots: Vec<u64>
+}
+
+pub fn Echo.blank() -> Echo {
+    Echo {
+        ready: false, fits: false, code: [], sets: [], sides: [.Other; 256], fold: [0; 256], folds: false, first: 0, second: 0,
+        ways: [], trail: [], slots: [],
+    }
+}
+
+@inline(always)
+priv fn has(s: [u64; 4], b: u8) -> bool { s[(b >> 6).to_u64()] >> (b & 63) & 1 == 1 }
+
+@cold
+pub fn Echo.prepare(mut e: Echo, n: bsed.nfa.Nfa, l: bsed.locale.Locale, wordy: bool, fold: bool) needs { bsed.locale.C } {
+    e.ready = true
+    e.fits = !n.has_rounds && l.encoding != .Multi
+    if !e.fits { return }
+    e.sides = bsed.auto.sides_of(n, l, wordy)
+    e.folds = fold
+    for b in 0..256u64 {
+        e.fold[b] = b.to_u8()
+        if !fold { continue }
+        let one: [u8; 1] = [b.to_u8()]
+        let c = l.char_at(one, 0, 1).code
+        if c == bsed.locale.NONE { continue }
+        let up = std.bytes.Bytes.new()
+        l.push(l.upper(c), mut up)
+        if up.len() == 1 { e.fold[b] = up.byte(0) } else if b < 128 { e.fits = false }
+    }
+    for s in n.sets { e.sets.push(s.bytes) }
+    for x in 0..n.states.len() {
+        let s = n.states[x]
+        let c = Code { op: .Match, arg: s.arg, next: s.next, alt: s.alt, then: ANY }
+        c.op = match s.op {
+            .Byte => .Byte
+            .Set => .Set
+            .Split => .Split
+            .Open => .Open
+            .Close | .CloseMaybe => .Close
+            .Assert => .Assert
+            .Back => .Back
+            .Match | .Exit => .Match
+        }
+        if s.op == .Split {
+            let body = n.states[s.next.to_u64()]
+            if body.op == .Set && body.next == x {
+                c.op = .Loop
+                c.arg = body.arg
+                c.then = next_byte(n, s.alt)
+            }
+        }
+        e.code.push(c)
+    }
+    e.slots = Vec.filled(2 * (n.groups.to_u64() + 1), NOWHERE)
+    e.look_for_twins(n)
+}
+
+/// The byte that has to come at state `x`, if there is just one.
+priv fn next_byte(n: bsed.nfa.Nfa, x: u32) -> u32 {
+    let s = n.states[x.to_u64()]
+    match s.op {
+        .Byte => s.arg
+        .Open | .Close | .CloseMaybe => next_byte(n, s.next)
+        _ => ANY
+    }
+}
+
+/// Finds a byte that always comes again at the same distance.
+priv fn Echo.look_for_twins(mut e: Echo, n: bsed.nfa.Nfa) {
+    let from: Vec<u64> = Vec.filled(n.groups.to_u64() + 1, NOWHERE)
+    let len: Vec<u64> = Vec.filled(n.groups.to_u64() + 1, 0)
+    let at: u64 = 0
+    let x = n.start
+    loop {
+        let s = n.states[x.to_u64()]
+        let g = s.arg.to_u64()
+        match s.op {
+            .Byte | .Set => at += 1
+            .Open => from[g] = at
+            .Close | .CloseMaybe => len[g] = at - from[g]
+            .Assert => {}
+            .Back => {
+                if from[g] == NOWHERE { return }
+                if len[g] > 0 {
+                    e.first = from[g]
+                    e.second = at
+                    return
+                }
+            }
+            _ => return
+        }
+        x = s.next
+    }
+}
+
+/// The next place from `from` on where a match could start, no later than `hi`. Past `hi` if there
+/// is none.
+@inline @overflow(wrap)
+priv fn Echo.next_start(e: Echo, d: [u8], from: u64, hi: u64) -> u64 {
+    if e.second == 0 { return from }
+    let p = from
+    if e.folds {
+        while p + e.second < hi && e.fold[d[p + e.first].to_u64()] != e.fold[d[p + e.second].to_u64()] { p += 1 }
+        return if p + e.second < hi { p } else { hi + 1 }
+    }
+    while p + e.second < hi {
+        if p + e.second + 32 > d.len() {
+            if d[p + e.first] == d[p + e.second] { return p }
+            p += 1
+            continue
+        }
+        let m = (std.simd.u8x32.load_slice(d, p + e.first) == std.simd.u8x32.load_slice(d, p + e.second)).bitmask()
+        if m != 0 {
+            p += m.trailing_zeros().to_u64()
+            return if p + e.second < hi { p } else { hi + 1 }
+        }
+        p += 32
+    }
+    hi + 1
+}
+
+/// Finds the first and longest match in `d[lo..hi]` that starts at `from` or later. True if there is
+/// one, which `groups` then tells about.
+pub fn Echo.find(mut e: Echo, n: bsed.nfa.Nfa, d: [u8], lo: u64, hi: u64, from: u64, sieve: bsed.hunt.Sieve, at_start: bool, mut groups: Vec<u64>) -> bool requires from <= hi && hi <= d.len() {
+    let p = from
+    let c = bsed.hunt.FRESH
+    loop {
+        p = e.next_start(d, p, hi)
+        if p > hi { return false }
+        if sieve.is_some() {
+            let q = sieve.next(d, p, hi, mut c)
+            if q == hi { return false }
+            if q > p {
+                if at_start { return false }
+                p = q
+                continue
+            }
+        }
+        if e.run(n, d, lo, hi, p, mut groups) { return true }
+        if at_start { return false }
+        p += 1
+        if p > hi { return false }
+    }
+}
+
+@inline(always)
+priv fn Echo.put(mut e: Echo, slot: u64, value: u64) {
+    e.trail.push(Old { slot, value: e.slots[slot] })
+    e.slots[slot] = value
+}
+
+/// Tries every way from `from`, and leaves the groups of the longest match in `groups`, or of the
+/// first of those that are as long.
+@overflow(wrap)
+priv fn Echo.run(mut e: Echo, n: bsed.nfa.Nfa, d: [u8], lo: u64, hi: u64, from: u64, mut groups: Vec<u64>) -> bool {
+    let best = NOWHERE
+    let exit: u32 = 0
+    e.ways.clear()
+    e.trail.clear()
+    for g in mut e.slots { g = NOWHERE }
+    let x = n.start
+    let i = from
+    loop {
+        let c = e.code[x.to_u64()]
+        let alive = false
+        match c.op {
+            .Byte => if i < hi && c.arg == d[i] {
+                i += 1
+                x = c.next
+                alive = true
+            }
+            .Set => if i < hi && has(e.sets[c.arg.to_u64()], d[i]) {
+                i += 1
+                x = c.next
+                alive = true
+            }
+            .Loop => {
+                let low = i
+                let set = e.sets[c.arg.to_u64()]
+                while i < hi && has(set, d[i]) { i += 1 }
+                if i > low {
+                    // The way back does what is left to do here.
+                    e.ways.push(Way { state: c.alt, then: c.then, at: i, low, trail: e.trail.len() })
+                } else {
+                    x = c.alt
+                    alive = true
+                }
+            }
+            .Split => {
+                e.ways.push(Way { state: c.alt, then: ANY, at: i, low: i, trail: e.trail.len() })
+                x = c.next
+                alive = true
+            }
+            .Open => {
+                let g = 2 * c.arg.to_u64()
+                e.put(g, i)
+                e.put(g + 1, NOWHERE)
+                x = c.next
+                alive = true
+            }
+            .Close => {
+                e.put(2 * c.arg.to_u64() + 1, i)
+                x = c.next
+                alive = true
+            }
+            .Assert => {
+                let before: bsed.nfa.Side = if i == lo { .Edge } else { e.sides[d[i - 1].to_u64()] }
+                if i == from { before = n.outside(before) }
+                if bsed.nfa.holds(c.arg, before, if i < hi { e.sides[d[i].to_u64()] } else { .Edge }, n.multiline) {
+                    x = c.next
+                    alive = true
+                }
+            }
+            .Back => {
+                let a = e.slots[2 * c.arg.to_u64()]
+                let b = e.slots[2 * c.arg.to_u64() + 1]
+                if a != NOWHERE && b != NOWHERE && b - a <= hi - i && e.is_same(d, a, i, b - a) {
+                    i += b - a
+                    x = c.next
+                    alive = true
+                }
+            }
+            .Match => if best == NOWHERE || i > best || (i == best && c.arg < exit) {
+                best = i
+                exit = c.arg
+                for k in 2..groups.len() { groups[k] = e.slots[k] }
+                groups[0] = from
+                groups[1] = i
+                // Nothing ends later than the text.
+                if i == hi && exit == 0 { return true }
+            }
+        }
+        if alive { continue }
+        // Goes back to the last place with something left to try.
+        loop {
+            let k = e.ways.len()
+            if k == 0 { return best != NOWHERE }
+            let w = e.ways[k - 1]
+            let at = w.at
+            if w.then != ANY {
+                // Only some places are worth it. What comes last can be right behind what the set took.
+                match std.bytes.rfind_byte(d[w.low..std.num.min(at + 1, hi)], w.then.to_u8()) {
+                    .Some(j) => at = w.low + j
+                    .None => {
+                        e.ways.truncate(k - 1)
+                        continue
+                    }
+                }
+            }
+            if at > w.low { e.ways[k - 1].at = at - 1 } else { e.ways.truncate(k - 1) }
+            let t = e.trail.len()
+            while t > w.trail {
+                t -= 1
+                let old = e.trail[t]
+                e.slots[old.slot] = old.value
+            }
+            e.trail.truncate(w.trail)
+            x = w.state
+            i = at
+            break
+        }
+    }
+}
+
+@inline
+priv fn Echo.is_same(e: Echo, d: [u8], a: u64, b: u64, len: u64) -> bool {
+    if len == 0 { return true }
+    if e.folds {
+        for k in 0..len { if e.fold[d[a + k].to_u64()] != e.fold[d[b + k].to_u64()] { return false } }
+        return true
+    }
+    d[a] == d[b] && std.bytes.eq(d[a..a + len], d[b..b + len])
+}

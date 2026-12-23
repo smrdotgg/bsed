@@ -15,16 +15,31 @@ pub struct Facts {
     /// known, and last.
     pub first: Vec<[u64; 4]>
     pub last: Option<[u64; 4]>
+    /// Set `leader` can go on taking characters at the start, as in `[a-z]*x`. So if there is no
+    /// match somewhere, there is none after more of those either.
+    pub leader: Option<u32>
+    /// That is all there is, at least once if `many`, or just once.
+    pub is_run: bool
+    pub many: bool
 }
 
 /// `starts` and `ends` say whether `^` and `$` mean the ends of a line.
 pub fn gather(p: bsed.syntax.Pattern, n: bsed.nfa.Nfa) -> Facts {
-    let f = Facts { literal: .None, need: .None, empty: false, at_start: false, at_end: false, first: [], last: .None }
+    let f = Facts { literal: .None, need: .None, empty: false, at_start: false, at_end: false, first: [], last: .None, leader: .None, is_run: false, many: false }
     f.empty = passes(n)
     f.at_start = !leads(n, n.start)
     f.at_end = !comes(n)
     f.first = firsts(n)
     f.last = last_of(n)
+    let x = p.nodes[p.root.to_u64()]
+    if x.kind == .Set {
+        f.leader = .Some(x.a)
+        f.is_run = true
+    } else if x.kind == .Repeat && x.a == 1 && x.b == bsed.syntax.FOREVER && p.nodes[x.kids[0].to_u64()].kind == .Set {
+        f.leader = .Some(p.nodes[x.kids[0].to_u64()].a)
+        f.is_run = true
+        f.many = true
+    } else { f.leader = leader_of(p, p.root) }
     if !p.has_stray {
         let s = Search { best: [], odds: std.u64.MAX, run: [], plain: true }
         s.visit(p, p.root, true)
@@ -33,6 +48,16 @@ pub fn gather(p: bsed.syntax.Pattern, n: bsed.nfa.Nfa) -> Facts {
         if !s.best.is_empty() { f.need = .Some(s.best) }
     }
     f
+}
+
+/// The set that node `x` can take any number of right at its start.
+priv fn leader_of(p: bsed.syntax.Pattern, x: u32) -> Option<u32> {
+    let n = p.nodes[x.to_u64()]
+    match n.kind {
+        .Cat | .Group => if n.kids.is_empty() { .None } else { leader_of(p, n.kids[0]) }
+        .Repeat => if n.b == bsed.syntax.FOREVER && p.nodes[n.kids[0].to_u64()].kind == .Set { .Some(p.nodes[n.kids[0].to_u64()].a) } else { .None }
+        _ => .None
+    }
 }
 
 /// Looks for texts that have to be there.
@@ -94,7 +119,7 @@ priv fn passes(n: bsed.nfa.Nfa) -> bool {
                 stack.push(s.alt)
             }
             // What a group took can be nothing.
-            .Open | .Close | .CloseMaybe | .Assert | .Back => stack.push(s.next)
+            .Open | .Close | .CloseMaybe | .Assert | .Back | .Exit => stack.push(s.next)
             _ => {}
         }
     }
@@ -124,7 +149,7 @@ priv fn leads(n: bsed.nfa.Nfa, from: u32) -> bool {
                 stack.push(s.next)
                 stack.push(s.alt)
             }
-            .Open | .Close | .CloseMaybe => stack.push(s.next)
+            .Open | .Close | .CloseMaybe | .Exit => stack.push(s.next)
             .Assert => if !is_start(s.arg) { stack.push(s.next) }
             _ => return true
         }
@@ -182,7 +207,7 @@ priv fn firsts(n: bsed.nfa.Nfa) -> Vec<[u64; 4]> {
                     at.push(s.next)
                     at.push(s.alt)
                 }
-                .Open | .Close | .CloseMaybe | .Assert => at.push(s.next)
+                .Open | .Close | .CloseMaybe | .Assert | .Exit => at.push(s.next)
                 .Back => return out
                 .Match => if i > 0 { return out }
                 _ => {

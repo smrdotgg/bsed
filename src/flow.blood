@@ -57,6 +57,8 @@ pub struct Stage {
     pub which: u64
     pub regex: u32
     pub show: Show
+    /// For `Map`, unless some characters take several bytes.
+    pub table: Vec<bsed.bulk.Table>
     pub inner: Vec<Stage>
     pub front: bsed.page.Page
     pub back: bsed.page.Page
@@ -65,7 +67,7 @@ pub struct Stage {
 pub fn Stage.new(act: Act) -> Stage {
     Stage {
         act, guard: ALL, negated: false, is_range: false, until: NONE, command: 0, which: 0, regex: NONE, show: .All,
-        inner: [], front: bsed.page.Page.new(), back: bsed.page.Page.new(),
+        table: [], inner: [], front: bsed.page.Page.new(), back: bsed.page.Page.new(),
     }
 }
 
@@ -93,7 +95,14 @@ pub struct Filling {
 pub struct Tools {
     pub edits: Vec<bsed.script.Edit>
     pub fillings: Vec<Filling>
+    /// What `y` does to bytes, for each map.
     pub tables: Vec<bsed.bulk.Table>
+    /// Upper and lower case.
+    upper: bsed.bulk.Table
+    lower: bsed.bulk.Table
+    /// Those tables are good for all bytes, or just for ASCII.
+    are_bytes: bool
+    are_ascii: bool
     pub maps: Vec<bsed.script.Mapping>
     /// The text of each command that has one, as it's printed.
     pub texts: Vec<std.bytes.Bytes>
@@ -105,8 +114,35 @@ pub struct Tools {
     pub settled: bool
 }
 
-pub fn Tools.new(s: bsed.script.Script, l: bsed.locale.Locale, delim: u8) -> Tools {
-    let t = Tools { edits: s.edits.clone(), fillings: [], tables: [], maps: s.maps.clone(), texts: [], l, delim, groups: [], spare: std.bytes.Bytes.new(), settled: false }
+pub fn Tools.new(s: bsed.script.Script, l: bsed.locale.Locale, delim: u8) -> Tools needs { bsed.locale.C } {
+    let turns = s.edits.any { e => e.parts.any { p => p.turn.is_some() } }
+    let are_bytes = turns && l.encoding != .Utf8 && l.encoding != .Multi
+    let are_ascii = turns
+    let up: [u8; 256] = [0; 256]
+    let down: [u8; 256] = [0; 256]
+    if turns {
+        for i in 0..256u64 {
+            up[i] = i.to_u8()
+            down[i] = i.to_u8()
+            let one: [u8; 1] = [i.to_u8()]
+            let c = l.char_at(one, 0, 1).code
+            if c == bsed.locale.NONE { continue }
+            let b = std.bytes.Bytes.new()
+            l.push(l.upper(c), mut b)
+            l.push(l.lower(c), mut b)
+            if b.len() == 2 {
+                up[i] = b.byte(0)
+                down[i] = b.byte(1)
+            } else {
+                are_bytes = false
+                if i < 128 { are_ascii = false }
+            }
+        }
+    }
+    let t = Tools {
+        upper: bsed.bulk.Table.new(up), lower: bsed.bulk.Table.new(down), are_bytes, are_ascii,
+        edits: s.edits.clone(), fillings: [], tables: [], maps: s.maps.clone(), texts: [], l, delim, groups: [], spare: std.bytes.Bytes.new(), settled: false,
+    }
     for e in s.edits { t.fillings.push(filling_of(e)) }
     for m in s.maps {
         // No line has its own end in it.
@@ -132,6 +168,14 @@ priv fn filling_of(e: bsed.script.Edit) -> Filling {
     f.len = f.text.len()
     f.text.resize(f.len + bsed.input.PAD, 0)
     f
+}
+
+/// The table that does the same as an edit, if there is one: it replaces one byte by another
+/// wherever it is.
+pub fn Tools.swap_for(t: Tools, which: u64, literal: [u8]) -> Option<bsed.bulk.Table> {
+    let f = t.fillings[which]
+    if literal.len() != 1 || !f.constant || f.len != 1 || !f.every || f.number > 1 { return .None }
+    .Some(bsed.bulk.Table.swap(literal[0], f.text.byte(0)))
 }
 
 /// Finds the lines a stage is for.
@@ -235,7 +279,7 @@ priv fn Stage.work(mut s: Stage, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<
             .Edit => if edit(mut rx[s.regex.to_u64()], mut t, s.which, s.show, d, r.from, r.to, mut copied, mut out) { changed = true }
             .Map => {
                 out.push(d, copied, r.from)
-                if t.maps[s.which].wide.is_empty() { t.tables[s.which].apply(d, r.from, r.to, mut out) } else { translate(t.maps[s.which], t.l, d, r.from, r.to, mut t.spare, mut out) }
+                if !s.table.is_empty() { s.table[0].apply(d, r.from, r.to, mut out) } else { translate(t.maps[s.which], t.l, d, r.from, r.to, mut t.spare, mut out) }
                 copied = r.to
                 changed = true
             }
@@ -327,9 +371,7 @@ priv fn fill(mut r: bsed.regex.Regex, mut t: Tools, which: u64, d: [u8], m: bsed
         t.groups.push(m.to)
     }
     if f.turns {
-        t.spare.clear()
-        bsed.replace.push(t.edits[which], d, t.groups, t.l, mut t.spare)
-        out.push(t.spare.view_of(), 0, t.spare.len())
+        turn(mut t, which, d, mut out)
         return
     }
     for p in f.pieces {
@@ -340,6 +382,59 @@ priv fn fill(mut r: bsed.regex.Regex, mut t: Tools, which: u64, d: [u8], m: bsed
             let end = t.groups[i + 1]
             if from != NOWHERE && from < end { out.push(d, from, end) }
         }
+    }
+}
+
+/// Puts in a replacement that changes case, with a table where that will do.
+priv fn turn(mut t: Tools, which: u64, d: [u8], mut out: bsed.page.Page) needs { bsed.locale.C } {
+    let good = t.are_bytes
+    if !good && t.are_ascii {
+        good = true
+        for p in t.edits[which].parts {
+            if p.group is .Some(g) {
+                let i = 2 * g.to_u64()
+                if i + 1 < t.groups.len() && t.groups[i] != NOWHERE && t.groups[i] < t.groups[i + 1] && std.bytes.find_non_ascii(d, t.groups[i], t.groups[i + 1]) < t.groups[i + 1] { good = false }
+            }
+            if std.bytes.find_non_ascii(p.text.view_of(), 0, p.text.len()) < p.text.len() { good = false }
+        }
+    }
+    if !good {
+        t.spare.clear()
+        bsed.replace.push(t.edits[which], d, t.groups, t.l, mut t.spare)
+        out.push(t.spare.view_of(), 0, t.spare.len())
+        return
+    }
+    let keep: bsed.script.Turn = .Keep
+    let once: bsed.script.Turn = .Keep
+    for p in t.edits[which].parts {
+        put_turned(t.upper, t.lower, p.text.view_of(), 0, p.text.len(), keep, mut once, mut out)
+        if p.group is .Some(g) {
+            let i = 2 * g.to_u64()
+            if i + 1 < t.groups.len() && t.groups[i] != NOWHERE { put_turned(t.upper, t.lower, d, t.groups[i], t.groups[i + 1], keep, mut once, mut out) }
+        }
+        if p.turn is .Some(x) {
+            if x == .NextUpper || x == .NextLower { once = x } else {
+                keep = x
+                once = .Keep
+            }
+        }
+    }
+}
+
+/// Adds `d[from..to]` with its case changed: that of its first byte by `once`, of the others by
+/// `keep`.
+priv fn put_turned(upper: bsed.bulk.Table, lower: bsed.bulk.Table, d: [u8], from: u64, to: u64, keep: bsed.script.Turn, mut once: bsed.script.Turn, mut out: bsed.page.Page) {
+    if from >= to { return }
+    let at = from
+    if once != .Keep {
+        out.push_byte(if once == .NextUpper { upper.of(d[at]) } else { lower.of(d[at]) })
+        once = .Keep
+        at += 1
+    }
+    match keep {
+        .Upper => upper.apply(d, at, to, mut out)
+        .Lower => lower.apply(d, at, to, mut out)
+        _ => out.push(d, at, to)
     }
 }
 
@@ -361,6 +456,7 @@ priv fn edit(mut r: bsed.regex.Regex, mut t: Tools, which: u64, show: Show, d: [
         }
         return any
     }
+    if t.fillings[which].constant { return edit_simply(mut r, t, which, d, from, to, mut copied, mut out) }
     let last = NOWHERE
     while at < to && r.next(d, at, to, mut c, mut m) {
         at = m.to
@@ -379,6 +475,77 @@ priv fn edit(mut r: bsed.regex.Regex, mut t: Tools, which: u64, show: Show, d: [
         }
         if empty { at += t.l.char_at(d, at, to).len }
     }
+    any
+}
+
+/// How much room for output [[edit_simply]] asks for at once.
+const LOT: u64 = 1 << 16
+
+/// The most bytes that are copied together, needed or not.
+const STEP: u64 = 32
+
+/// Copies `d[from..to]` to offset `at` of `out`, where there has to be room for [[STEP]] bytes more.
+@inline(always) @overflow(wrap)
+priv fn copy(d: [u8], from: u64, to: u64, mut out: [u8], at: u64) {
+    if to - from <= STEP && from + STEP <= d.len() {
+        std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(d, from), mut out, at)
+    } else {
+        let _ = std.slice.copy_bytes(mut out[at..at + (to - from)], d[from..to])
+    }
+}
+
+/// The same for a replacement that never changes.
+@overflow(wrap)
+priv fn edit_simply(mut r: bsed.regex.Regex, t: Tools, which: u64, d: [u8], from: u64, to: u64, mut copied: u64, mut out: bsed.page.Page) -> bool needs { bsed.locale.C } {
+    let every = t.fillings[which].every
+    let text = t.fillings[which].text.view_of()
+    let n = t.fillings[which].len
+    let short = std.simd.u8x32.load_slice(text, 0)
+    let c = bsed.hunt.FRESH
+    let m = bsed.regex.Span { from, to: from }
+    let at = from
+    let last = NOWHERE
+    let any = false
+    let more = true
+    let done = copied
+    let wanted = LOT
+    while more {
+        out.reserve(wanted)
+        let base = out.len
+        let room = out.d.len() - base
+        let o = out.d.slice_mut(base, base + room)
+        let k: u64 = 0
+        more = false
+        while at < to && r.next(d, at, to, mut c, mut m) {
+            at = m.to
+            let empty = m.from == m.to
+            // Nothing doesn't match right after something did.
+            if !empty || m.from != last {
+                let gap = m.from - done
+                if k + gap + n + 2 * STEP > room {
+                    // Take this match again with more room.
+                    at = m.from
+                    more = true
+                    wanted = gap + n + LOT
+                    break
+                }
+                any = true
+                copy(d, done, m.from, mut o, k)
+                k += gap
+                if n <= STEP { std.simd.u8x32.store_slice(short, mut o, k) } else { copy(text, 0, n, mut o, k) }
+                k += n
+                done = m.to
+                last = m.to
+                if !every {
+                    at = std.bytes.find_byte(d, at, to, t.delim) + 1
+                    continue
+                }
+            }
+            if empty { at += t.l.char_at(d, at, to).len }
+        }
+        out.len = base + k
+    }
+    copied = done
     any
 }
 

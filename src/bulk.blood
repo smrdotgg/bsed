@@ -30,6 +30,23 @@ pub fn Table.new(bytes: [u8; 256]) -> Table {
     t
 }
 
+/// What comes of doing `t` first and then `u`.
+pub fn Table.then(t: Table, u: Table) -> Table {
+    let bytes = t.bytes
+    for b in mut bytes { b = u.bytes[b.to_u64()] }
+    Table.new(bytes)
+}
+
+pub fn Table.of(t: Table, b: u8) -> u8 { t.bytes[b.to_u64()] }
+
+/// Changes nothing but `from`, into `to`.
+pub fn Table.swap(from: u8, to: u8) -> Table {
+    let bytes: [u8; 256] = [0; 256]
+    for i in 0..256u64 { bytes[i] = i.to_u8() }
+    bytes[from.to_u64()] = to
+    Table.new(bytes)
+}
+
 /// Whether some other byte becomes `b`.
 pub fn Table.makes(t: Table, b: u8) -> bool {
     for i in 0..256u64 { if t.bytes[i] == b && i != b.to_u64() { return true } }
