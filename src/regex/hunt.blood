@@ -218,6 +218,10 @@ priv fn Sieve.block(s: Sieve, d: [u8], at: u64) -> u32 {
     ~m.bitmask()
 }
 
+/// The same for just the first set.
+@inline(always)
+pub fn Sieve.block_of_one(s: Sieve, d: [u8], at: u64) -> u32 { ~misses(s.lo[0], s.hi[0], std.simd.u8x32.load_slice(d, at)).bitmask() }
+
 /// The next place in `d[from..to]` where bytes pass, or `to`.
 @overflow(wrap)
 pub fn Sieve.next(s: Sieve, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64 requires from <= to && to <= d.len() {

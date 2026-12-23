@@ -1,4 +1,8 @@
 /// Many blocks of lines at once, each by a thread of its own, with the results in order.
+///
+/// Where a script has ranges, what to do with a block depends on whether they go on from the block
+/// before. A thread takes that to be as it was at the end of the last block that is done. Often
+/// that's right, and if it turns out not to be, the block is done again.
 namespace bsed.crew
 
 /// How much a thread takes at once.
@@ -15,8 +19,9 @@ pub struct Part { pub raw: i32, pub from: u64, pub to: u64 }
 /// What went wrong, and whether that was with reading.
 pub struct Trouble { pub reading: bool, pub errno: std.os.Errno }
 
-/// A finished block: what is to be written is `page.d[from..to]`.
-priv struct Done { page: bsed.page.Page, from: u64, to: u64 }
+/// A finished block: `text.d[from..to]`, and what became of it in `page` if that is `changed`. The
+/// ranges were taken to be like `before`, and ended up like `after`.
+priv struct Done { text: bsed.page.Page, from: u64, to: u64, page: bsed.page.Page, changed: bool, before: Vec<bsed.script.Range>, after: Vec<bsed.script.Range> }
 
 /// Finished blocks that wait for their turn, and pages that wait for a block.
 priv struct Waiting {
@@ -26,6 +31,10 @@ priv struct Waiting {
     writing: bool
     free: Vec<bsed.page.Page>
     trouble: Option<Trouble>
+    /// The ranges after everything that has been written, and after the last block that is done.
+    ranges: Vec<bsed.script.Range>
+    guess: Vec<bsed.script.Range>
+    guessed: u64
 }
 
 /// What the threads share.
@@ -61,10 +70,12 @@ pub fn size_for(p: Part) -> u64 needs { std.os.Libc } {
 
 /// Runs the stages on a part of a file and writes the result to `out`. Returns the number of lines
 /// if `counts` says so.
-pub fn run(p: Part, workers: u64, stages: Vec<bsed.flow.Stage>, regexes: Vec<bsed.regex.Regex>, tools: bsed.flow.Tools, out: i32, counts: bool) -> u64 needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C } fails { Trouble } {
+pub fn run(p: Part, workers: u64, stages: Vec<bsed.flow.Stage>, regexes: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, tools: bsed.flow.Tools, out: i32, counts: bool) -> u64 needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C } fails { Trouble } {
     let slots = 3 * workers
     let q = Crew {
-        waiting: std.sync.Mutex.new(Waiting { ready: Vec.from_fn(slots) { _ => .None }, next: 0, writing: false, free: [], trouble: .None }),
+        waiting: std.sync.Mutex.new(Waiting {
+            ready: Vec.from_fn(slots) { _ => .None }, next: 0, writing: false, free: [], trouble: .None, ranges: ranges.clone(), guess: ranges.clone(), guessed: 0,
+        }),
         out, blocks: (p.to - p.from + BLOCK - 1) / BLOCK,
         claim: std.sync.Atomic.new(0u64), lines: std.sync.Atomic.new(0u64), failed: std.sync.Atomic.new(false),
         permits: std.sync.Semaphore.new(slots),
@@ -79,6 +90,7 @@ pub fn run(p: Part, workers: u64, stages: Vec<bsed.flow.Stage>, regexes: Vec<bse
     let Crew { waiting, out: _, blocks: _, claim: _, lines, failed: _, permits: _ } = move q
     let left = waiting.into_inner()
     if std.mem.take(mut left.trouble) is .Some(t) { return fail t }
+    ranges = left.ranges.clone()
     lines.load(.Relaxed)
 }
 
@@ -95,15 +107,19 @@ priv fn Crew.work(q: Crew, p: Part, mut w: Worker, counts: bool) needs { std.os.
         let to: u64 = 0
         if try { read_block(p, i, w.tools.delim, mut w.text, mut from, mut to)? } is .Err(e) { q.give_up(Trouble { reading: true, errno: e }) }
         if counts { let _ = q.lines.fetch_add(std.bytes.count_byte(w.text.d.view_range(from, to), w.tools.delim), .Relaxed) }
-        let changed = bsed.flow.run(mut w.stages, mut w.regexes, mut w.ranges, mut w.tools, w.text.d.view_of(), from, to, mut w.front, mut w.back)
-        let page = q.spare()
-        if changed {
-            std.mem.swap(mut page, mut w.front)
-            from = 0
-            to = page.len
-        } else { std.mem.swap(mut page, mut w.text) }
-        if q.finish(i, Done { page: move page, from, to }) { q.write_ready() }
+        let before = q.waiting.with { mut x => x.guess.clone() }
+        w.ranges = before.clone()
+        let changed = w.run(from, to)
+        let d = Done { text: q.spare(), from, to, page: q.spare(), changed, before: move before, after: w.ranges.clone() }
+        std.mem.swap(mut d.text, mut w.text)
+        std.mem.swap(mut d.page, mut w.front)
+        if q.finish(i, move d) { q.write_ready(mut w) }
     }
+}
+
+/// Runs the stages on what it has read. If that changes anything, the result is in `front`.
+priv fn Worker.run(mut w: Worker, from: u64, to: u64) -> bool needs { bsed.locale.C } {
+    bsed.flow.run(mut w.stages, mut w.regexes, mut w.ranges, mut w.tools, w.text.d.view_of(), from, to, mut w.front, mut w.back)
 }
 
 /// Reads block `i`: the lines that start in its share of the part, but the first of them only for
@@ -162,6 +178,10 @@ priv fn Crew.give_up(q: Crew, move t: Trouble) {
 priv fn Crew.finish(q: Crew, i: u64, move d: Done) -> bool {
     let mine: Option<Done> = .Some(move d)
     q.waiting.with { mut x =>
+        if i >= x.guessed {
+            x.guessed = i
+            if mine is .Some(d) { x.guess = d.after.clone() }
+        }
         let n = x.ready.len()
         x.ready[i % n] = mine.take()
         let turn = !x.writing && x.next == i
@@ -170,19 +190,40 @@ priv fn Crew.finish(q: Crew, i: u64, move d: Done) -> bool {
     }
 }
 
+/// Whether ranges are as far as they were thought to be.
+priv fn agree(a: Vec<bsed.script.Range>, b: Vec<bsed.script.Range>) -> bool {
+    for i in 0..a.len() { if a[i].phase != b[i].phase { return false } }
+    true
+}
+
 /// Writes finished blocks until the next one isn't.
-priv fn Crew.write_ready(q: Crew) needs { std.os.Libc } {
+priv fn Crew.write_ready(q: Crew, mut w: Worker) needs { std.os.Libc, bsed.locale.C } {
     let more = true
     while more {
+        let now: Vec<bsed.script.Range> = []
         let taken = q.waiting.with { mut x =>
+            now = x.ranges.clone()
             let at = x.next % x.ready.len()
             x.ready[at].take()
         }
-        if taken is .Some(d) && d.from < d.to && !q.failed.load(.Relaxed) {
-            if try { std.os.write_raw_all(q.out, d.page.d.view_range(d.from, d.to))? } is .Err(e) { q.give_up(Trouble { reading: false, errno: e }) }
+        let .Some(d) = move taken else { return }
+        if !agree(d.before, now) {
+            std.mem.swap(mut d.text, mut w.text)
+            w.ranges = move now
+            d.changed = w.run(d.from, d.to)
+            d.after = w.ranges.clone()
+            std.mem.swap(mut d.text, mut w.text)
+            std.mem.swap(mut d.page, mut w.front)
         }
+        let written = if d.changed { d.page.view() } else { d.text.d.view_range(d.from, d.to) }
+        if !written.is_empty() && !q.failed.load(.Relaxed) && try { std.os.write_raw_all(q.out, written)? } is .Err(e) { q.give_up(Trouble { reading: false, errno: e }) }
+        let mine: Option<Done> = .Some(move d)
         more = q.waiting.with { mut x =>
-            if taken.take() is .Some(d) { x.free.push(d.page) }
+            if mine.take() is .Some(d) {
+                x.ranges = d.after
+                x.free.push(d.text)
+                x.free.push(d.page)
+            }
             x.next += 1
             let more = x.ready[x.next % x.ready.len()].is_some()
             x.writing = more

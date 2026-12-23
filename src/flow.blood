@@ -92,6 +92,8 @@ pub struct Filling {
     turns: bool
     every: bool
     number: u64
+    /// The same for runs of bytes, if it's short and has nothing but the match in it.
+    swap: Option<bsed.hunt.Swap>
 }
 
 /// What the stages of a script use, apart from its patterns.
@@ -146,7 +148,7 @@ pub fn Tools.new(s: bsed.script.Script, l: bsed.locale.Locale, delim: u8) -> Too
         upper: bsed.bulk.Table.new(up), lower: bsed.bulk.Table.new(down), are_bytes, are_ascii,
         edits: s.edits.clone(), fillings: [], tables: [], maps: s.maps.clone(), texts: [], l, delim, groups: [], spare: std.bytes.Bytes.new(), settled: false,
     }
-    for e in s.edits { t.fillings.push(filling_of(e)) }
+    for e in s.edits { t.fillings.push(filling_of(e, e.regex != bsed.script.AGAIN && s.regexes[e.regex.to_u64()].is_grouped())) }
     for m in s.maps {
         // No line has its own end in it.
         let bytes = m.bytes
@@ -157,10 +159,20 @@ pub fn Tools.new(s: bsed.script.Script, l: bsed.locale.Locale, delim: u8) -> Too
     t
 }
 
-priv fn filling_of(e: bsed.script.Edit) -> Filling {
-    let f = Filling { text: std.bytes.Bytes.new(), len: 0, pieces: [], constant: true, has_groups: e.groups > 0, turns: false, every: e.every, number: e.number }
+/// `grouped` tells that the first group is the whole match.
+priv fn filling_of(e: bsed.script.Edit, grouped: bool) -> Filling {
+    let f = Filling { text: std.bytes.Bytes.new(), len: 0, pieces: [], constant: true, has_groups: false, turns: false, every: e.every, number: e.number, swap: .None }
+    // How long the texts before and after the match are, if it's there once.
+    let before: u64 = 0
+    let after: u64 = 0
+    let times: u64 = 0
     for p in e.parts {
-        f.pieces.push(Piece { from: f.text.len(), len: p.text.len(), group: p.group ?? NONE })
+        let group = p.group ?? NONE
+        if group == 1 && grouped { group = 0 }
+        if group != NONE && group > 0 { f.has_groups = true }
+        if times == 0 { before += p.text.len() } else { after += p.text.len() }
+        if group == 0 { times += 1 }
+        f.pieces.push(Piece { from: f.text.len(), len: p.text.len(), group })
         f.text.push_bytes(p.text.view_of())
         if p.group.is_some() { f.constant = false }
         if p.turn.is_some() {
@@ -170,6 +182,10 @@ priv fn filling_of(e: bsed.script.Edit) -> Filling {
     }
     f.len = f.text.len()
     f.text.resize(f.len + bsed.input.PAD, 0)
+    if f.every && f.number <= 1 && !f.has_groups && !f.turns && times <= 1 && before <= bsed.hunt.SHORT && after <= bsed.hunt.SHORT {
+        let text = f.text.view_of()
+        f.swap = .Some(bsed.hunt.Swap { before: std.simd.u8x32.load_slice(text, 0), n: before, keep: times == 1, after: std.simd.u8x32.load_slice(text, before), m: after })
+    }
     f
 }
 
@@ -474,6 +490,13 @@ priv fn edit(mut r: bsed.regex.Regex, mut t: Tools, which: u64, show: Show, d: [
         }
         return any
     }
+    if t.fillings[which].swap is .Some(w) && r.can_replace(d, from, to) {
+        if !r.next(d, from, to, mut c, mut m) { return false }
+        out.push(d, copied, m.from)
+        r.replace(w, d, m.from, to, mut out)
+        copied = to
+        return true
+    }
     if t.fillings[which].constant { return edit_simply(mut r, t, which, d, from, to, mut copied, mut out) }
     let last = NOWHERE
     while at < to && r.next(d, at, to, mut c, mut m) {
@@ -526,7 +549,7 @@ priv fn edit_simply(mut r: bsed.regex.Regex, t: Tools, which: u64, d: [u8], from
     let any = false
     let more = true
     let done = copied
-    let wanted = LOT
+    let wanted = std.num.min(LOT, 2 * (to - from) + n)
     while more {
         out.reserve(wanted)
         let base = out.len

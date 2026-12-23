@@ -5,6 +5,8 @@ namespace bsed.input
 pub const PAD: u64 = 64
 /// The most to read at once.
 const CHUNK: u64 = 1 << 18
+/// The most to read at first. Often that's enough.
+const TASTE: u64 = 1 << 14
 
 pub struct Input {
     files: Vec<std.bytes.Bytes>
@@ -18,6 +20,8 @@ pub struct Input {
     /// The open file, or -1. `ended` once it has no more.
     pub raw: i32
     ended: bool
+    /// Nothing of it has been read.
+    fresh: bool
     /// The file that the current line is from, counting from 1.
     pub source: u64
     /// Read bytes that no line has been made of are `d[at..end]`.
@@ -47,8 +51,8 @@ pub fn Input.new(files: Vec<std.bytes.Bytes>, separate: bool, delim: u8, careful
     let all = files.clone()
     if all.is_empty() { all.push(std.bytes.Bytes.from_vec(std.bytes.of_str("-"))) }
     Input {
-        files: move all, next: 0, separate, delim, careful, raw: -1, ended: true, source: 0,
-        d: std.bytes.Bytes.zeroed(CHUNK + PAD), at: 0, end: 0, line: 0, lo: 0, hi: 0, whole: true, moves: 0, near: FAR, ends: 0,
+        files: move all, next: 0, separate, delim, careful, raw: -1, ended: true, fresh: true, source: 0,
+        d: std.bytes.Bytes.zeroed(TASTE + 1 + PAD), at: 0, end: 0, line: 0, lo: 0, hi: 0, whole: true, moves: 0, near: FAR, ends: 0,
     }
 }
 
@@ -74,6 +78,7 @@ pub fn Input.advance(mut r: Input) {
 pub fn Input.begin(mut r: Input, raw: i32) {
     r.raw = raw
     r.ended = false
+    r.fresh = true
     r.near = FAR
 }
 
@@ -101,7 +106,15 @@ pub fn Input.close(mut r: Input) needs { std.os.Libc } {
 priv fn Input.fill(mut r: Input, keep: u64) needs { std.os.Libc } fails { std.os.Errno } {
     r.near = FAR
     let size = r.d.len() - PAD
-    if keep > 0 && size - r.end < CHUNK / 2 {
+    // The buffer is small until it turns out that there is more.
+    if size < CHUNK && size - r.end < TASTE / 2 {
+        r.d.resize(CHUNK + PAD, 0)
+        size = CHUNK
+        r.moves += 1
+        bsed.posix.widen(r.raw)
+    }
+    let least = if size < CHUNK { TASTE / 2 } else { CHUNK / 2 }
+    if keep > 0 && size - r.end < least {
         r.d.copy_within(0, keep, r.end - keep)
         r.end -= keep
         r.at -= keep
@@ -110,12 +123,13 @@ priv fn Input.fill(mut r: Input, keep: u64) needs { std.os.Libc } fails { std.os
         r.moves += 1
     }
     // One byte stays free for the end of a line that has none.
-    if size - r.end < CHUNK / 2 {
+    if size - r.end < least {
         r.d.resize(r.d.len() * 2, 0)
         size = r.d.len() - PAD
         r.moves += 1
     }
-    let most = if r.careful && bsed.posix.place(r.raw).is_none() { 1 } else { std.num.min(size - r.end - 1, CHUNK) }
+    let most = if r.careful && bsed.posix.place(r.raw).is_none() { 1 } else { std.num.min(size - r.end - 1, if r.fresh { TASTE } else { CHUNK }) }
+    r.fresh = false
     let n = bsed.posix.read(r.raw, mut r.d.slice_mut(r.end, r.end + most))?
     if n == 0 { r.ended = true }
     r.end += n

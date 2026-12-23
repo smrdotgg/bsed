@@ -15,13 +15,17 @@ pub struct Facts {
     /// known, and last.
     pub first: Vec<[u64; 4]>
     pub last: Option<[u64; 4]>
-    /// Set `leader` can go on taking characters at the start, as in `[a-z]*x`. So if there is no
-    /// match somewhere, there is none after more of those either.
-    pub leader: Option<u32>
+    /// Characters it can go on taking at the start, as in `[a-z]*x`. So if there is no match
+    /// somewhere, there is none after more of those either.
+    pub leader: Option<Chars>
     /// That is all there is, at least once if `many`, or just once.
     pub is_run: bool
     pub many: bool
 }
+
+/// A set of characters: those of one byte, and whether there may be others.
+@derive(Copy)
+pub struct Chars { pub bytes: [u64; 4], pub wide: bool }
 
 /// `starts` and `ends` say whether `^` and `$` mean the ends of a line.
 pub fn gather(p: bsed.syntax.Pattern, n: bsed.nfa.Nfa) -> Facts {
@@ -31,15 +35,17 @@ pub fn gather(p: bsed.syntax.Pattern, n: bsed.nfa.Nfa) -> Facts {
     f.at_end = !comes(n)
     f.first = firsts(n)
     f.last = last_of(n)
-    let x = p.nodes[p.root.to_u64()]
-    if x.kind == .Set {
-        f.leader = .Some(x.a)
-        f.is_run = true
-    } else if x.kind == .Repeat && x.a == 1 && x.b == bsed.syntax.FOREVER && p.nodes[x.kids[0].to_u64()].kind == .Set {
-        f.leader = .Some(p.nodes[x.kids[0].to_u64()].a)
-        f.is_run = true
-        f.many = true
-    } else { f.leader = leader_of(p, p.root) }
+    let x = p.root
+    while p.nodes[x.to_u64()].kind == .Group { x = p.nodes[x.to_u64()].kids[0] }
+    f.leader = chars_of(p, x)
+    f.is_run = f.leader.is_some()
+    if !f.is_run {
+        f.leader = leader_of(p, x)
+        let n = p.nodes[x.to_u64()]
+        // All there is, if one of them is needed.
+        f.is_run = f.leader.is_some() && (n.kind == .Repeat && n.a == 1 || n.kind == .Cat && n.kids.len() == 2 && chars_of(p, n.kids[0]).is_some() && p.nodes[n.kids[1].to_u64()].a == 0)
+        f.many = f.is_run
+    }
     if !p.has_stray {
         let s = Search { best: [], odds: std.u64.MAX, run: [], plain: true }
         s.visit(p, p.root, true)
@@ -50,12 +56,36 @@ pub fn gather(p: bsed.syntax.Pattern, n: bsed.nfa.Nfa) -> Facts {
     f
 }
 
-/// The set that node `x` can take any number of right at its start.
-priv fn leader_of(p: bsed.syntax.Pattern, x: u32) -> Option<u32> {
+/// What node `x` takes, if that is always one character.
+priv fn chars_of(p: bsed.syntax.Pattern, x: u32) -> Option<Chars> {
     let n = p.nodes[x.to_u64()]
     match n.kind {
-        .Cat | .Group => if n.kids.is_empty() { .None } else { leader_of(p, n.kids[0]) }
-        .Repeat => if n.b == bsed.syntax.FOREVER && p.nodes[n.kids[0].to_u64()].kind == .Set { .Some(p.nodes[n.kids[0].to_u64()].a) } else { .None }
+        .Byte => {
+            let bytes: [u64; 4] = [0; 4]
+            bytes[(n.a >> 6).to_u64()] = 1u64 << (n.a & 63).to_u64()
+            .Some(Chars { bytes, wide: false })
+        }
+        .Set => .Some(Chars { bytes: p.sets[n.a.to_u64()].bytes, wide: p.sets[n.a.to_u64()].wide })
+        _ => .None
+    }
+}
+
+/// The characters that node `x` can take any number of right at its start.
+priv fn leader_of(p: bsed.syntax.Pattern, x: u32) -> Option<Chars> {
+    let n = p.nodes[x.to_u64()]
+    match n.kind {
+        .Cat => {
+            if n.kids.is_empty() { return .None }
+            let first = p.nodes[n.kids[0].to_u64()]
+            if first.kind != .Byte && first.kind != .Set { return leader_of(p, n.kids[0]) }
+            // As in `aa*`.
+            if n.kids.len() < 2 || p.nodes[n.kids[1].to_u64()].kind != .Repeat { return .None }
+            let next = p.nodes[p.nodes[n.kids[1].to_u64()].kids[0].to_u64()]
+            let same = next.kind == first.kind && (next.a == first.a || first.kind == .Set && p.sets[next.a.to_u64()] == p.sets[first.a.to_u64()])
+            if same { leader_of(p, n.kids[1]) } else { .None }
+        }
+        .Group => leader_of(p, n.kids[0])
+        .Repeat => if n.b == bsed.syntax.FOREVER { chars_of(p, n.kids[0]) } else { .None }
         _ => .None
     }
 }

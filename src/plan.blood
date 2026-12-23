@@ -11,7 +11,8 @@ pub struct Plan {
     pub until: u64
     /// The last line of all is different.
     pub minds_last: bool
-    /// Nothing carries over from one line to the next.
+    /// Nothing carries over from one line to the next, except whether they are in a range between two
+    /// patterns.
     pub is_free: bool
     /// Lines that one of these patterns matches have to be taken one at a time after all.
     pub triggers: Vec<u32>
@@ -243,7 +244,7 @@ priv fn Planner.guard(mut p: Planner, s: bsed.script.Script, i: u64, mut g: bsed
         .Nowhere | .Line { n: _ } => {}
         _ => {
             g.is_range = true
-            p.is_free = false
+            if g.guard == bsed.flow.NONE { p.is_free = false }
             p.last = bsed.script.AGAIN
             if c.to is .Match { which } {
                 g.until = p.resolve(which)?

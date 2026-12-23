@@ -1,0 +1,142 @@
+/// Replacing runs of bytes, 64 bytes at a time.
+namespace bsed.hunt
+
+/// How many bytes are done together.
+const LAP: u64 = 64
+
+/// How many of them are read and written at once.
+const HALF: u64 = 32
+
+/// The most bytes that [[Swap]] can put before or after a run.
+pub const SHORT: u64 = 32
+
+/// How much room for output is asked for at once.
+const LOT: u64 = 1 << 16
+
+/// What to do with a run: put `before[..n]` there, then the run itself if `keep`, then
+/// `after[..m]`. Both texts have room for reading [[SHORT]] bytes.
+@derive(Copy)
+pub struct Swap { pub before: simd<u8, 32>, pub n: u64, pub keep: bool, pub after: simd<u8, 32>, pub m: u64 }
+
+@inline(always) @overflow(wrap)
+priv fn put(d: [u8], from: u64, mut o: [u8], k: u64) {
+    std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(d, from), mut o, k)
+    std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(d, from + HALF), mut o, k + HALF)
+}
+
+/// Writes the new form of `d[at..at + LAP]` to offset `k` of `o` and returns where it ends. Only the
+/// first `size` bytes can be in a run. `inside` tells whether a run is going on.
+///
+/// Every piece is copied as if it were as long as can be, and the next one goes over what was too
+/// much. That takes no decisions, other than how many runs there are.
+@inline(always) @overflow(wrap)
+priv fn Sieve.lap(s: Sieve, w: Swap, many: bool, keep: bool, d: [u8], at: u64, size: u64, mut inside: u64, mut o: [u8], from: u64) -> u64 {
+    let k = from
+    let mask = s.block_of_one(d, at).to_u64() | s.block_of_one(d, at + HALF).to_u64() << 32
+    if size < LAP { mask &= (1u64 << size) - 1 }
+    if mask | inside == 0 {
+        put(d, at, mut o, k)
+        return k + LAP
+    }
+    if !many {
+        let pos: u64 = 0
+        while mask != 0 {
+            let p = mask.trailing_zeros()
+            mask &= mask - 1
+            put(d, at + pos, mut o, k)
+            k += p - pos
+            std.simd.u8x32.store_slice(w.before, mut o, k)
+            k += w.n
+            if keep {
+                o[k] = d[at + p]
+                std.simd.u8x32.store_slice(w.after, mut o, k + 1)
+                k += 1 + w.m
+            }
+            pos = p + 1
+        }
+        put(d, at + pos, mut o, k)
+        return k + (LAP - pos)
+    }
+    let shifted = mask << 1 | inside
+    let starts = mask & ~shifted
+    let ends = shifted & ~mask
+    let pos: u64 = 0
+    if inside == 1 {
+        pos = ends.trailing_zeros()
+        if keep {
+            put(d, at, mut o, k)
+            k += pos
+            if ends != 0 {
+                std.simd.u8x32.store_slice(w.after, mut o, k)
+                k += w.m
+            }
+        }
+        ends &= ends - 1
+    }
+    inside = mask >> 63
+    while starts != 0 {
+        let p = starts.trailing_zeros()
+        // 64 if it goes on after these.
+        let q = ends.trailing_zeros()
+        put(d, at + pos, mut o, k)
+        k += p - pos
+        std.simd.u8x32.store_slice(w.before, mut o, k)
+        k += w.n
+        if keep {
+            put(d, at + p, mut o, k)
+            k += q - p
+            if ends != 0 {
+                std.simd.u8x32.store_slice(w.after, mut o, k)
+                k += w.m
+            }
+        }
+        starts &= starts - 1
+        ends &= ends - 1
+        pos = q
+    }
+    put(d, at + pos, mut o, k)
+    k + (LAP - pos)
+}
+
+/// The same close to the end of the buffer, where there isn't enough to read.
+@cold @overflow(wrap)
+priv fn Sieve.last_lap(s: Sieve, w: Swap, many: bool, d: [u8], at: u64, size: u64, mut inside: u64, mut o: [u8], k: u64) -> u64 {
+    let own: [u8; 128] = [0; 128]
+    let n = std.num.min(size, d.len() - at)
+    let _ = std.slice.copy_bytes(mut own[0..n], d[at..at + n])
+    s.lap(w, many, w.keep, own, 0, size, mut inside, mut o, k)
+}
+
+@inline(always) @overflow(wrap)
+priv fn Sieve.laps(s: Sieve, w: Swap, many: bool, keep: bool, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) {
+    let at = from
+    let inside: u64 = 0
+    // What a lap can write at most, counting what is too much.
+    let most = LAP * (2 + w.n + w.m) + 2 * LAP
+    while at < to {
+        let lot = std.num.min(LOT, 2 * (to - at))
+        out.reserve(lot + most)
+        let base = out.len
+        let o = out.d.slice_mut(base, base + lot + most)
+        let k: u64 = 0
+        while at < to && k < lot {
+            let size = std.num.min(to - at, LAP)
+            k = if at + 2 * LAP <= d.len() { s.lap(w, many, keep, d, at, size, mut inside, mut o, k) } else { s.last_lap(w, many, d, at, size, mut inside, mut o, k) }
+            // What comes after the end was copied as well.
+            k -= LAP - size
+            at += LAP
+        }
+        out.len = base + k
+    }
+}
+
+/// Copies `d[from..to]` to `out` with every run of bytes of the only set replaced, or every such byte
+/// unless `many`. No run goes on after `to`.
+pub fn Sieve.replace(s: Sieve, w: Swap, many: bool, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) requires from <= to && to <= d.len() {
+    if many {
+        if w.keep { s.laps(w, true, true, d, from, to, mut out) } else { s.laps(w, true, false, d, from, to, mut out) }
+    } else if w.keep { s.laps(w, false, true, d, from, to, mut out) } else { s.laps(w, false, false, d, from, to, mut out) }
+}
+
+/// Whether [[Sieve.replace]] can be used.
+pub fn Sieve.can_replace(s: Sieve) -> bool { s.is_exact && s.count == 1 }

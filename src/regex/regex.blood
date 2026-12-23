@@ -63,6 +63,7 @@ pub struct Regex {
     run: bsed.hunt.Sieve
     many: bool
     is_wide: bool
+    grouped: bool
     /// Bytes that a match can start with any number of.
     leader: [u64; 4]
     /// The same as `sieve` with an end of line before, or for the last byte with one after.
@@ -123,13 +124,13 @@ pub fn Regex.new(d: [u8], o: Options, l: bsed.locale.Locale) -> Regex needs { bs
     }
     let sieve = if f.empty { bsed.hunt.Sieve.none() } else { bsed.hunt.Sieve.new(f.first) }
     let leader: [u64; 4] = [0; 4]
-    if f.leader is .Some(x) { leader = p.sets[x.to_u64()].bytes }
+    if f.leader is .Some(x) { leader = x.bytes }
     leader[(o.delim >> 6).to_u64()] &= ~edge[(o.delim >> 6).to_u64()]
     let run = bsed.hunt.Sieve.none()
     let is_wide = false
     if f.is_run && f.leader is .Some(x) && !slow {
         let set = leader
-        is_wide = p.sets[x.to_u64()].wide
+        is_wide = x.wide
         if is_wide {
             set[2] = std.u64.MAX
             set[3] = std.u64.MAX
@@ -137,7 +138,7 @@ pub fn Regex.new(d: [u8], o: Options, l: bsed.locale.Locale) -> Regex needs { bs
         run = bsed.hunt.Sieve.new([set])
     }
     let r = Regex {
-        run, many: f.many, is_wide, leader,
+        run, many: f.many, is_wide, leader, grouped: p.nodes[p.root.to_u64()].kind == .Group,
         n, l, fold: o.fold, delim: o.delim, groups: p.groups, wordy: p.has_words, has_back: slow, has_stray: p.has_stray,
         empty: f.empty, at_start: f.at_start, at_end: f.at_end, way: .Each, literal, need, sieve,
         outer: if outer.len() > 1 { bsed.hunt.Sieve.new(outer) } else { bsed.hunt.Sieve.none() },
@@ -173,6 +174,15 @@ pub fn Regex.fork(r: Regex) -> Regex { r.clone() }
 pub fn Regex.is_local(r: Regex) -> bool {
     !bsed.bulk.has(r.literal.text.view_of(), r.delim) && !bsed.bulk.has(r.need.text.view_of(), r.delim)
 }
+
+/// Whether the first group is always the whole match.
+pub fn Regex.is_grouped(r: Regex) -> bool { r.grouped }
+
+/// Whether [[Regex.replace]] can do it all on `d[from..to]`.
+pub fn Regex.can_replace(r: Regex, d: [u8], from: u64, to: u64) -> bool { r.run.can_replace() && (!r.is_wide || std.bytes.find_non_ascii(d, from, to) == to) }
+
+/// Copies the lines `d[from..to]` with all matches replaced.
+pub fn Regex.replace(r: Regex, w: bsed.hunt.Swap, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) { r.run.replace(w, r.many, d, from, to, mut out) }
 
 /// The only text it matches, if there is just one.
 pub fn Regex.fixed(r: Regex) -> Option<Vec<u8>> {

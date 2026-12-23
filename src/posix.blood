@@ -7,6 +7,11 @@ pub shareable extern service Calls {
     fn fchown(fd: i32, owner: u32, group: u32) -> i32 fails { std.os.Errno } = "fchown";
 }
 
+const F_SETPIPE_SZ: i32 = 1031
+
+/// Has a pipe hold more, so that both sides have to wait less often. Other files don't mind.
+pub fn widen(raw: i32) needs { std.os.Libc } { if std.os.target() is .Linux { let _ = try { std.os.Libc.fcntl(raw, F_SETPIPE_SZ, 1 << 20)? } } }
+
 /// Reads up to `into.len()` bytes, waiting for the first. Zero is the end.
 pub fn read(raw: i32, mut into: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
     loop {

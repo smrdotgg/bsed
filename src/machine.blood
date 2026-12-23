@@ -413,7 +413,7 @@ priv fn Machine.share(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed
     let workers = bsed.crew.size_for(part)
     if workers < 2 { return }
     if try { m.streams[m.main].flush()? } is .Err(b) { return fail b.fault() }
-    match try { bsed.crew.run(part, workers, m.plan.stages, m.s.regexes, m.tools, m.streams[m.main].raw, m.counts)? } {
+    match try { bsed.crew.run(part, workers, m.plan.stages, m.s.regexes, mut m.ranges, m.tools, m.streams[m.main].raw, m.counts)? } {
         .Ok(lines) => m.input.skip_to(to, lines)
         .Err(t) => return fail if t.reading { m.unreadable(t.errno) } else { m.streams[m.main].broken(t.errno) }
     }

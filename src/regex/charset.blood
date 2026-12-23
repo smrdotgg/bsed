@@ -1,10 +1,11 @@
 /// Sets of characters.
 namespace bsed.charset
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Range { pub lo: u32, pub hi: u32 }
 
 /// Which characters an element of a pattern takes.
+@derive(Eq)
 pub struct Set {
     /// Characters of one byte, by that byte.
     pub bytes: [u64; 4]
