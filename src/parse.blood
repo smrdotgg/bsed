@@ -520,10 +520,10 @@ priv fn Reader.pattern_address(mut r: Reader) -> u32 needs { bsed.locale.C } fai
     let .Some(raw) = r.until(delim, true) else { return fail r.bad(why) }
     let fold = false
     let multiline = false
-    while !r.o.posix {
+    loop {
         r.skip_blanks()
         let c = r.peek() ?? 0
-        if c == 'I' { fold = true } else if c == 'M' { multiline = true } else { break }
+        if r.o.posix { break } else if c == 'I' { fold = true } else if c == 'M' { multiline = true } else { break }
         r.at += 1
     }
     r.pattern(raw, fold, multiline, true)?
