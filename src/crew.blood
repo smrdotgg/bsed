@@ -23,12 +23,11 @@ pub struct Trouble { pub reading: bool, pub errno: std.os.Errno }
 /// ranges were taken to be like `before`, and ended up like `after`.
 priv struct Done { text: bsed.page.Page, from: u64, to: u64, page: bsed.page.Page, changed: bool, before: Vec<bsed.script.Range>, after: Vec<bsed.script.Range> }
 
-/// Finished blocks that wait for their turn, and pages that wait for a block.
-priv struct Waiting {
+/// What the threads have in common.
+priv struct Common {
+    /// Finished blocks that wait for their turn.
     ready: Vec<Option<Done>>
-    /// The block that goes out next.
-    next: u64
-    writing: bool
+    /// Pages that wait for a block.
     free: Vec<bsed.page.Page>
     trouble: Option<Trouble>
     /// The ranges after everything that has been written, and after the last block that is done.
@@ -37,17 +36,11 @@ priv struct Waiting {
     guessed: u64
 }
 
-/// What the threads share.
 priv linear struct Crew {
-    waiting: std.sync.Mutex<Waiting>
+    lane: bsed.lane.Lane
+    common: std.sync.Mutex<Common>
     out: i32
-    blocks: u64
-    claim: std.sync.Atomic<u64>
     lines: std.sync.Atomic<u64>
-    failed: std.sync.Atomic<bool>
-    /// Finished blocks only pile up while an earlier one isn't done. A permit comes before a block,
-    /// so the earliest one always has one.
-    permits: std.sync.Semaphore
 }
 
 /// Everything that a thread needs for itself.
@@ -71,15 +64,9 @@ pub fn size_for(p: Part) -> u64 needs { std.os.Libc } {
 /// Runs the stages on a part of a file and writes the result to `out`. Returns the number of lines
 /// if `counts` says so.
 pub fn run(p: Part, workers: u64, stages: Vec<bsed.flow.Stage>, regexes: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, tools: bsed.flow.Tools, out: i32, counts: bool) -> u64 needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C } fails { Trouble } {
-    let slots = 3 * workers
-    let q = Crew {
-        waiting: std.sync.Mutex.new(Waiting {
-            ready: Vec.from_fn(slots) { _ => .None }, next: 0, writing: false, free: [], trouble: .None, ranges: ranges.clone(), guess: ranges.clone(), guessed: 0,
-        }),
-        out, blocks: (p.to - p.from + BLOCK - 1) / BLOCK,
-        claim: std.sync.Atomic.new(0u64), lines: std.sync.Atomic.new(0u64), failed: std.sync.Atomic.new(false),
-        permits: std.sync.Semaphore.new(slots),
-    }
+    let lane = bsed.lane.Lane.new((p.to - p.from + BLOCK - 1) / BLOCK, workers)
+    let common = Common { ready: Vec.from_fn(lane.slots) { _ => .None }, free: [], trouble: .None, ranges: ranges.clone(), guess: ranges.clone(), guessed: 0 }
+    let q = Crew { lane: move lane, common: std.sync.Mutex.new(move common), out, lines: std.sync.Atomic.new(0u64) }
     let _ = std.tasks.run_workers(workers) { _ =>
         let w = Worker {
             stages: stages.clone(), regexes: regexes.clone(), ranges: [], tools: tools.clone(),
@@ -87,8 +74,9 @@ pub fn run(p: Part, workers: u64, stages: Vec<bsed.flow.Stage>, regexes: Vec<bse
         }
         q.work(p, mut w, counts)
     }
-    let Crew { waiting, out: _, blocks: _, claim: _, lines, failed: _, permits: _ } = move q
-    let left = waiting.into_inner()
+    let Crew { lane, common, out: _, lines } = move q
+    lane.close()
+    let left = common.into_inner()
     if std.mem.take(mut left.trouble) is .Some(t) { return fail t }
     ranges = left.ranges.clone()
     lines.load(.Relaxed)
@@ -96,24 +84,27 @@ pub fn run(p: Part, workers: u64, stages: Vec<bsed.flow.Stage>, regexes: Vec<bse
 
 /// What one thread does.
 priv fn Crew.work(q: Crew, p: Part, mut w: Worker, counts: bool) needs { std.os.Libc, bsed.locale.C } {
-    loop {
-        q.permits.acquire(1)
-        let i = q.claim.fetch_add(1, .Relaxed)
-        if i >= q.blocks || q.failed.load(.Relaxed) {
-            q.permits.release(1)
-            return
-        }
+    while q.lane.claim() is .Some(i) {
         let from: u64 = 0
         let to: u64 = 0
         if try { read_block(p, i, w.tools.delim, mut w.text, mut from, mut to)? } is .Err(e) { q.give_up(Trouble { reading: true, errno: e }) }
         if counts { let _ = q.lines.fetch_add(std.bytes.count_byte(w.text.d.view_range(from, to), w.tools.delim), .Relaxed) }
-        let before = q.waiting.with { mut x => x.guess.clone() }
+        let before = q.common.with { mut x => x.guess.clone() }
         w.ranges = before.clone()
         let changed = w.run(from, to)
         let d = Done { text: q.spare(), from, to, page: q.spare(), changed, before: move before, after: w.ranges.clone() }
         std.mem.swap(mut d.text, mut w.text)
         std.mem.swap(mut d.page, mut w.front)
-        if q.finish(i, move d) { q.write_ready(mut w) }
+        let slot = q.lane.slot(i)
+        let mine: Option<Done> = .Some(move d)
+        q.common.with { mut x =>
+            if i >= x.guessed {
+                x.guessed = i
+                if mine is .Some(d) { x.guess = d.after.clone() }
+            }
+            x.ready[slot] = mine.take()
+        }
+        if q.lane.finish(i) { q.write_ready(i, mut w) }
     }
 }
 
@@ -164,30 +155,14 @@ priv fn extend(p: Part, start: u64, upto: u64, mut b: bsed.page.Page) needs { st
     }
 }
 
-priv fn Crew.spare(q: Crew) -> bsed.page.Page { q.waiting.with { mut x => x.free.pop() ?? bsed.page.Page.new() } }
+priv fn Crew.spare(q: Crew) -> bsed.page.Page { q.common.with { mut x => x.free.pop() ?? bsed.page.Page.new() } }
 
 /// Stops everyone.
 @cold
 priv fn Crew.give_up(q: Crew, move t: Trouble) {
-    q.failed.store(true, .Relaxed)
+    q.lane.stop()
     let mine: Option<Trouble> = .Some(move t)
-    q.waiting.with { mut x => if x.trouble.is_none() { x.trouble = mine.take() } }
-}
-
-/// Puts a finished block in line. True if the caller has to write now.
-priv fn Crew.finish(q: Crew, i: u64, move d: Done) -> bool {
-    let mine: Option<Done> = .Some(move d)
-    q.waiting.with { mut x =>
-        if i >= x.guessed {
-            x.guessed = i
-            if mine is .Some(d) { x.guess = d.after.clone() }
-        }
-        let n = x.ready.len()
-        x.ready[i % n] = mine.take()
-        let turn = !x.writing && x.next == i
-        if turn { x.writing = true }
-        turn
-    }
+    q.common.with { mut x => if x.trouble.is_none() { x.trouble = mine.take() } }
 }
 
 /// Whether ranges are as far as they were thought to be.
@@ -196,15 +171,15 @@ priv fn agree(a: Vec<bsed.script.Range>, b: Vec<bsed.script.Range>) -> bool {
     true
 }
 
-/// Writes finished blocks until the next one isn't.
-priv fn Crew.write_ready(q: Crew, mut w: Worker) needs { std.os.Libc, bsed.locale.C } {
-    let more = true
-    while more {
+/// Writes finished blocks from block `first` on until the next one isn't.
+priv fn Crew.write_ready(q: Crew, first: u64, mut w: Worker) needs { std.os.Libc, bsed.locale.C } {
+    let i = first
+    loop {
+        let slot = q.lane.slot(i)
         let now: Vec<bsed.script.Range> = []
-        let taken = q.waiting.with { mut x =>
+        let taken = q.common.with { mut x =>
             now = x.ranges.clone()
-            let at = x.next % x.ready.len()
-            x.ready[at].take()
+            x.ready[slot].take()
         }
         let .Some(d) = move taken else { return }
         if !agree(d.before, now) {
@@ -216,19 +191,16 @@ priv fn Crew.write_ready(q: Crew, mut w: Worker) needs { std.os.Libc, bsed.local
             std.mem.swap(mut d.page, mut w.front)
         }
         let written = if d.changed { d.page.view() } else { d.text.d.view_range(d.from, d.to) }
-        if !written.is_empty() && !q.failed.load(.Relaxed) && try { std.os.write_raw_all(q.out, written)? } is .Err(e) { q.give_up(Trouble { reading: false, errno: e }) }
+        if !written.is_empty() && !q.lane.is_stopped() && try { std.os.write_raw_all(q.out, written)? } is .Err(e) { q.give_up(Trouble { reading: false, errno: e }) }
         let mine: Option<Done> = .Some(move d)
-        more = q.waiting.with { mut x =>
+        q.common.with { mut x =>
             if mine.take() is .Some(d) {
                 x.ranges = d.after
                 x.free.push(d.text)
                 x.free.push(d.page)
             }
-            x.next += 1
-            let more = x.ready[x.next % x.ready.len()].is_some()
-            x.writing = more
-            more
         }
-        q.permits.release(1)
+        if !q.lane.pass(i) { return }
+        i += 1
     }
 }

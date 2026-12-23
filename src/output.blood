@@ -4,6 +4,9 @@ namespace bsed.output
 /// Bytes to collect before writing.
 const ROOM: u64 = 1 << 16
 
+/// Instead of a file, for one that keeps everything until someone takes it.
+pub const NOBODY: i32 = -1
+
 /// A file that is open for writing.
 pub struct Stream {
     pub raw: i32
@@ -11,6 +14,8 @@ pub struct Stream {
     pub d: bsed.page.Page
     /// Write at once.
     pub eager: bool
+    /// Bytes to collect.
+    room: u64
 }
 
 /// Trouble with writing.
@@ -21,7 +26,7 @@ pub fn Broken.fault(b: Broken) -> bsed.fault.Fault needs { bsed.locale.C } { bse
 pub fn Stream.new(raw: i32, name: [u8], eager: bool) -> Stream {
     let n = std.bytes.Bytes.new()
     n.push_bytes(name)
-    Stream { raw, name: n, d: bsed.page.Page.new(), eager }
+    Stream { raw, name: n, d: bsed.page.Page.new(), eager, room: if raw == NOBODY { std.u64.MAX } else { ROOM } }
 }
 
 priv fn Stream.write(s: Stream, d: [u8], what: str) needs { std.os.Libc } fails { Broken } {
@@ -50,7 +55,7 @@ priv fn Stream.spill(mut s: Stream, d: [u8], from: u64, to: u64) needs { std.os.
 /// Writes `d[from..to]`.
 @inline
 pub fn Stream.put(mut s: Stream, d: [u8], from: u64, to: u64) needs { std.os.Libc } fails { Broken } requires from <= to && to <= d.len() {
-    if s.d.len + (to - from) > ROOM { return s.spill(d, from, to)? }
+    if s.d.len + (to - from) > s.room { return s.spill(d, from, to)? }
     s.d.push(d, from, to)
 }
 

@@ -1,0 +1,77 @@
+/// Handing out blocks to threads and having them take turns afterwards, in order.
+namespace bsed.lane
+
+priv struct Order {
+    /// Which finished blocks wait for their turn, by [[Lane.slot]].
+    ready: Vec<bool>
+    /// The block whose turn it is.
+    next: u64
+    /// Someone is busy with it.
+    taken: bool
+}
+
+pub linear struct Lane {
+    order: std.sync.Mutex<Order>
+    blocks: u64
+    /// How many blocks can be under way or waiting at once.
+    pub slots: u64
+    claimed: std.sync.Atomic<u64>
+    stopped: std.sync.Atomic<bool>
+    /// Finished blocks only pile up while an earlier one isn't done. A permit comes before a block,
+    /// so the earliest one always has one.
+    permits: std.sync.Semaphore
+}
+
+pub fn Lane.new(blocks: u64, workers: u64) -> Lane {
+    let slots = 3 * workers
+    Lane {
+        order: std.sync.Mutex.new(Order { ready: Vec.filled(slots, false), next: 0, taken: false }),
+        blocks, slots, claimed: std.sync.Atomic.new(0u64), stopped: std.sync.Atomic.new(false), permits: std.sync.Semaphore.new(slots),
+    }
+}
+
+/// The next block to work on, unless that was all.
+pub fn Lane.claim(l: Lane) -> Option<u64> {
+    l.permits.acquire(1)
+    let i = l.claimed.fetch_add(1, .Relaxed)
+    if i < l.blocks && !l.is_stopped() { return .Some(i) }
+    l.permits.release(1)
+    .None
+}
+
+/// Has everyone stop.
+pub fn Lane.stop(l: Lane) { l.stopped.store(true, .Relaxed) }
+
+pub fn Lane.is_stopped(l: Lane) -> bool { l.stopped.load(.Relaxed) }
+
+/// Where to keep what became of block `i`. No other block that is under way has the same.
+pub fn Lane.slot(l: Lane, i: u64) -> u64 { i % l.slots }
+
+/// Tells that block `i` is done. If it's its turn, the caller has to deal with it, and with those that
+/// [[Lane.pass]] names.
+pub fn Lane.finish(l: Lane, i: u64) -> bool {
+    l.order.with { mut x =>
+        x.ready[i % x.ready.len()] = true
+        let turn = !x.taken && x.next == i
+        if turn { x.taken = true }
+        turn
+    }
+}
+
+/// Moves on to the block after `i`. False if that isn't done yet.
+pub fn Lane.pass(l: Lane, i: u64) -> bool {
+    let more = l.order.with { mut x =>
+        let n = x.ready.len()
+        x.ready[i % n] = false
+        x.next = i + 1
+        x.taken = x.ready[x.next % n]
+        x.taken
+    }
+    l.permits.release(1)
+    more
+}
+
+pub fn Lane.close(move l: Lane) {
+    let Lane { order, blocks: _, slots: _, claimed: _, stopped: _, permits: _ } = move l
+    let _ = order.into_inner()
+}

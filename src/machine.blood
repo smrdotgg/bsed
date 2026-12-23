@@ -92,6 +92,8 @@ pub struct Machine {
     /// Many lines at once. It's off if the script or an option rules that out.
     glides: bool
     counts: bool
+    /// Nothing is left over from one cycle to the next.
+    loose: bool
     plan: bsed.plan.Plan
     tools: bsed.flow.Tools
     front: bsed.page.Page
@@ -117,6 +119,33 @@ priv struct Code { when: When, negated: bool, gathers: bool, name: u8, regex: u3
 priv struct Gap { moves: u64, from: u64, to: u64 }
 
 const NO_GAP: Gap = Gap { moves: std.u64.MAX, from: 0, to: 0 }
+
+/// Whether nothing is left over from one cycle to the next, no matter which lines there are, and a
+/// cycle takes only so many.
+priv fn is_loose(s: bsed.script.Script, codes: Vec<Code>) -> bool {
+    let shows_first = false
+    let goes_on = false
+    for i in 0..s.commands.len() {
+        let c = s.commands[i]
+        let simple = match c.from { .Always | .Last | .Match { which: _ } => true, _ => false } && c.to is .Nowhere
+        let known = match c.name {
+            '{' | '}' | ':' | 'p' | 'd' | 'b' | 't' | 'T' | 'n' | 'N' | 'g' | 'G' | 'z' | 'y' | 'l' | 'a' | 'i' | 'c' => true
+            's' => !s.edits[c.which].run && s.edits[c.which].output.is_none()
+            'P' => {
+                shows_first = true
+                true
+            }
+            'D' => {
+                goes_on = true
+                true
+            }
+            _ => false
+        }
+        if !simple || !known || codes[i].gathers { return false }
+    }
+    // With both, there are lines left over most of the time.
+    !shows_first || !goes_on
+}
 
 priv fn code_of(s: bsed.script.Script, i: u64) -> Code {
     let c = s.commands[i]
@@ -170,6 +199,7 @@ pub fn Machine.new(move o: Options, move s: bsed.script.Script, files: Vec<std.b
     let tools = bsed.flow.Tools.new(s, l, o.delim)
     let codes: Vec<Code> = []
     for i in 0..n { codes.push(code_of(s, i)) }
+    let loose = glides && is_loose(s, codes)
     let tables: Vec<bsed.bulk.Table> = []
     for y in s.maps { tables.push(bsed.bulk.Table.new(y.bytes)) }
     let swaps: Vec<Option<bsed.bulk.Table>> = []
@@ -185,7 +215,7 @@ pub fn Machine.new(move o: Options, move s: bsed.script.Script, files: Vec<std.b
         gaps: Vec.filled(s.regexes.len(), NO_GAP), touched: false, lulls: Vec.filled(s.regexes.len(), NO_GAP), pause: 0, dull: 0,
         ranges: Vec.filled(n, bsed.script.Range { phase: .Idle, end: 0 }), last: bsed.script.AGAIN, replaced: false, later: [], groups: [],
         readers: move readers, draft: .None, failed: false,
-        glides, counts, plan: bsed.plan.Plan.none(), tools: move tools, front: bsed.page.Page.new(), back: bsed.page.Page.new(), shared: 0,
+        glides, counts, loose, plan: bsed.plan.Plan.none(), tools: move tools, front: bsed.page.Page.new(), back: bsed.page.Page.new(), shared: 0,
     }
 }
 
@@ -206,6 +236,7 @@ priv fn Machine.run_all(mut m: Machine) -> u8 needs { std.os.Libc, std.tasks.Tas
     if m.o.debug { m.trace_script()? }
     let code: u8 = 0
     loop {
+        if m.loose && m.shared != m.input.next { m.relay()? }
         if m.glides { m.glide()? }
         if !m.next_line()? { break }
         if m.o.debug { m.trace_input()? }
@@ -328,14 +359,20 @@ priv fn Machine.take(mut m: Machine, join: bool) -> bool needs { std.os.Libc, bs
     }
 }
 
+/// Has the line that was just taken for the pattern space.
+@inline
+priv fn Machine.start_line(mut m: Machine) {
+    m.space.read(m.input.whole)
+    m.replaced = false
+    m.touched = false
+}
+
 /// Reads a line into the pattern space. False at the end of all input.
 priv fn Machine.next_line(mut m: Machine) -> bool needs { std.os.Libc, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
     loop {
         if m.input.at < m.input.end || m.input.raw >= 0 {
             if m.take(false)? {
-                m.space.read(m.input.whole)
-                m.replaced = false
-                m.touched = false
+                m.start_line()
                 return true
             }
             m.finish_file()?
@@ -345,16 +382,84 @@ priv fn Machine.next_line(mut m: Machine) -> bool needs { std.os.Libc, std.sys.R
     }
 }
 
+/// Another for a different thread to use, with no input and nobody to print to.
+pub fn Machine.fork(m: Machine) -> Machine needs { bsed.locale.C } {
+    let f = Machine.new(m.o.clone(), m.s.clone(), [], m.l, m.program)
+    f.input.separate = true
+    f.streams.push(bsed.output.Stream.new(bsed.output.NOBODY, "", false))
+    f
+}
+
+/// Runs cycles from offset `from` of a file on, until one would start at `stop` or later, or in one of
+/// the `places`. With `late`, the first line doesn't count. Notes in `marks` where the first cycles
+/// started. What is printed stays here.
+pub fn Machine.leg(mut m: Machine, raw: i32, from: u64, stop: u64, late: bool, places: Vec<bsed.relay.Mark>, mut marks: Vec<bsed.relay.Mark>) -> bsed.relay.Reached needs { std.os.Libc, std.tasks.Tasks, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
+    m.input.begin_at(raw, from, stop)
+    m.main_open = false
+    m.pause = 0
+    m.later.clear()
+    if late { let _ = m.take(false)? }
+    let k: u64 = 0
+    while !m.input.is_past() {
+        let at = m.input.offset()
+        while k < places.len() && places[k].at < at { k += 1 }
+        if k < places.len() && places[k].at == at { break }
+        if marks.len() < bsed.relay.MARKS { marks.push(bsed.relay.Mark { at, printed: m.streams[0].d.len }) } else {
+            m.glide()?
+            if m.input.is_past() { break }
+        }
+        if !m.take(false)? { break }
+        m.start_line()
+        let outcome: Outcome = .Again
+        while outcome is .Again {
+            outcome = m.cycle()?
+            m.finish_cycle(outcome)?
+        }
+    }
+    bsed.relay.Reached { at: m.input.offset(), open: m.main_open }
+}
+
+/// Hands over what it has printed.
+pub fn Machine.give(mut m: Machine, mut to: bsed.page.Page) {
+    std.mem.swap(mut m.streams[0].d, mut to)
+    m.streams[0].d.len = 0
+}
+
+/// Has several threads run the script on the rest of a large file, unless there is an even better way.
+priv fn Machine.relay(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
+    if m.input.raw < 0 { return }
+    m.replan()
+    if m.plan.good && m.plan.is_free && m.plan.until == NOWHERE { return }
+    m.shared = m.input.next
+    // What comes last depends on the next file.
+    if m.main_open || m.streams[m.main].eager || !m.input.separate && m.input.has_next() { return }
+    let .Some((from, to)) = m.input.left(bsed.relay.LEAST) else { return }
+    if try { m.streams[m.main].flush()? } is .Err(b) { return fail b.fault() }
+    match try { bsed.relay.run(m, bsed.relay.Track { raw: m.input.raw, from, to, out: m.streams[m.main].raw })? } {
+        .Ok(r) => {
+            m.input.skip_to(r.at, 0)
+            m.main_open = r.open
+        }
+        .Err(e) => return fail m.streams[m.main].broken(e)
+    }
+}
+
+/// Makes a plan for the next line on, unless there is one.
+priv fn Machine.replan(mut m: Machine) {
+    let n = m.input.line + 1
+    if n > m.plan.until || m.tools.settled {
+        m.tools.settled = false
+        m.plan = bsed.plan.make(m.s, m.tools, m.ranges, m.o.quiet, m.o.delim, n)
+    }
+}
+
 /// Runs the script on as many lines as possible at once, up to the next one that needs a cycle of
 /// its own.
 priv fn Machine.glide(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C } fails { bsed.fault.Fault } {
-    while m.input.raw >= 0 || m.input.at < m.input.end {
+    while (m.input.raw >= 0 || m.input.at < m.input.end) && !m.input.is_past() {
         let n = m.input.line + 1
         if n < m.pause { return }
-        if n > m.plan.until || m.tools.settled {
-            m.tools.settled = false
-            m.plan = bsed.plan.make(m.s, m.tools, m.ranges, m.o.quiet, m.o.delim, n)
-        }
+        m.replan()
         if !m.plan.good { return }
         if m.shared != m.input.next && m.plan.is_free && m.plan.until == NOWHERE {
             m.shared = m.input.next
@@ -367,6 +472,7 @@ priv fn Machine.glide(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed
         }
         let at = m.input.at
         if end == at { return }
+        end = m.input.within(end)
         if !m.plan.triggers.is_empty() {
             end = m.lull(end)
             let is_long = end - at > 1024
@@ -816,9 +922,7 @@ priv fn Machine.cycle(mut m: Machine) -> Outcome needs { std.os.Libc, std.sys.Pr
                 if !m.o.quiet { m.print_pattern(false)? }
                 if m.later.len() > 0 { m.print_later()? }
                 let _ = m.take(false)?
-                m.space.read(m.input.whole)
-                m.replaced = false
-                m.touched = false
+                m.start_line()
             }
             'D' => {
                 let hi = m.space.hi(m.input)

@@ -40,7 +40,16 @@ pub struct Input {
     /// Ends of lines that were already seen: `ends` has a bit for each from `near` on.
     near: u64
     ends: u32
+    /// Others read the same file. This one goes on at offset `place` and is for lines that start before
+    /// `stop`.
+    pub shares: bool
+    place: u64
+    stop: u64
 }
+
+/// How much to read beyond `stop` at first, and at most.
+const BEYOND: u64 = 1 << 12
+const TOO_FAR: u64 = 1 << 17
 
 /// Far from any position, even after wrapping around.
 const FAR: u64 = 1 << 63
@@ -52,7 +61,7 @@ pub fn Input.new(files: Vec<std.bytes.Bytes>, separate: bool, delim: u8, careful
     if all.is_empty() { all.push(std.bytes.Bytes.from_vec(std.bytes.of_str("-"))) }
     Input {
         files: move all, next: 0, separate, delim, careful, raw: -1, ended: true, fresh: true, source: 0,
-        d: std.bytes.Bytes.zeroed(TASTE + 1 + PAD), at: 0, end: 0, line: 0, lo: 0, hi: 0, whole: true, moves: 0, near: FAR, ends: 0,
+        d: std.bytes.Bytes.zeroed(TASTE + 1 + PAD), at: 0, end: 0, line: 0, lo: 0, hi: 0, whole: true, moves: 0, near: FAR, ends: 0, shares: false, place: 0, stop: 0,
     }
 }
 
@@ -80,6 +89,36 @@ pub fn Input.begin(mut r: Input, raw: i32) {
     r.ended = false
     r.fresh = true
     r.near = FAR
+}
+
+/// Reads the part of a file from offset `from` on that has the lines which start before `stop`.
+pub fn Input.begin_at(mut r: Input, raw: i32, from: u64, stop: u64) {
+    r.raw = raw
+    r.shares = true
+    r.place = from
+    r.stop = stop
+    r.ended = false
+    r.fresh = false
+    r.at = 0
+    r.end = 0
+    r.lo = 0
+    r.hi = 0
+    r.near = FAR
+    r.moves += 1
+}
+
+/// The offset in the file of what comes next, if this is one of several.
+pub fn Input.offset(r: Input) -> u64 { r.place - std.num.min(r.end - r.at, r.place) }
+
+/// Whether what comes next is for someone else.
+@inline
+pub fn Input.is_past(r: Input) -> bool { r.shares && r.offset() >= r.stop }
+
+/// Where the lines up to `end` end that are for this one.
+pub fn Input.within(r: Input, end: u64) -> u64 {
+    if !r.shares { return end }
+    let to = r.at + (r.stop - r.offset())
+    if end <= to { end } else { std.bytes.find_byte(r.d.view_of(), to - 1, end, r.delim) + 1 }
 }
 
 /// Goes back to where the open file starts, if it can.
@@ -130,7 +169,14 @@ priv fn Input.fill(mut r: Input, keep: u64) needs { std.os.Libc } fails { std.os
     }
     let most = if r.careful && bsed.posix.place(r.raw).is_none() { 1 } else { std.num.min(size - r.end - 1, if r.fresh { TASTE } else { CHUNK }) }
     r.fresh = false
-    let n = bsed.posix.read(r.raw, mut r.d.slice_mut(r.end, r.end + most))?
+    let n: u64 = 0
+    if r.shares {
+        // This wouldn't be worth it.
+        if r.place >= r.stop + TOO_FAR { return fail std.os.Errno { code: std.os.EFBIG } }
+        most = std.num.min(most, if r.place < r.stop { r.stop - r.place + BEYOND } else { TASTE })
+        n = bsed.posix.read_at(r.raw, mut r.d.slice_mut(r.end, r.end + most), r.place)?
+        r.place += n
+    } else { n = bsed.posix.read(r.raw, mut r.d.slice_mut(r.end, r.end + most))? }
     if n == 0 { r.ended = true }
     r.end += n
 }
@@ -220,15 +266,20 @@ pub fn Input.whole_lines(mut r: Input, mind_last: bool) -> u64 needs { std.os.Li
     }
 }
 
-/// The rest of the open file up to the end of its last line, or with `mind_last` up to where that
-/// starts, if this is a regular file with at least `least` bytes left.
-pub fn Input.rest(r: Input, mind_last: bool, least: u64) -> Option<(u64, u64)> needs { std.os.Libc } {
+/// The rest of the open file, if this is a regular one with at least `least` bytes left.
+pub fn Input.left(r: Input, least: u64) -> Option<(u64, u64)> needs { std.os.Libc } {
     if r.raw < 0 || r.ended { return .None }
     let .Ok(st) = try { bsed.posix.look(r.raw)? } else { return .None }
     let size = std.num.max(std.sys.stat_size(st), 0).to_u64()
     if size < least || !bsed.posix.is_regular(st) { return .None }
     let from = bsed.posix.place(r.raw)? - (r.end - r.at)
-    if from + least > size { return .None }
+    if from + least > size { .None } else { .Some((from, size)) }
+}
+
+/// The rest of the open file up to the end of its last line, or with `mind_last` up to where that
+/// starts, if this is a regular file with at least `least` bytes left.
+pub fn Input.rest(r: Input, mind_last: bool, least: u64) -> Option<(u64, u64)> needs { std.os.Libc } {
+    let (from, size) = r.left(least)?
     // Lines are short, or this isn't for them.
     let b = std.bytes.Bytes.zeroed(1 << 14)
     let start = size - b.len()

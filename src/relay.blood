@@ -1,0 +1,152 @@
+/// Cycles of a script on many blocks of a file at once.
+///
+/// This is for scripts that have nothing left over at the end of a cycle, but may take any number of
+/// lines in one. So nobody can tell where in a block the first cycle starts before the block before
+/// is done. A thread starts with the first line, which is right for most scripts, and notes where the
+/// next few cycles started. If the block before ends in one of those places, all is well from there
+/// on. If it doesn't, cycles are run from where it ended until they come to such a place.
+namespace bsed.relay
+
+/// Files with less left aren't worth it.
+pub const LEAST: u64 = 1 << 18
+const SMALLEST: u64 = 1 << 16
+const LARGEST: u64 = 1 << 18
+const MOST_WORKERS: u64 = 16
+
+/// A place in the file where a cycle started, and how much had been printed by then.
+@derive(Copy)
+pub struct Mark { pub at: u64, pub printed: u64 }
+
+/// How many of those to remember for a block.
+pub const MARKS: u64 = 32
+
+/// The part of an open file to work on, and where to write.
+pub struct Track { pub raw: i32, pub from: u64, pub to: u64, pub out: i32 }
+
+/// How far it got, and whether the last line printed has no end.
+@derive(Copy)
+pub struct Reached { pub at: u64, pub open: bool }
+
+/// What became of a block: cycles that started before `stop`, up to offset `end` of the file.
+priv struct Done { page: bsed.page.Page, marks: Vec<Mark>, stop: u64, end: u64, open: bool, good: bool }
+
+priv struct Common {
+    ready: Vec<Option<Done>>
+    free: Vec<bsed.page.Page>
+    /// Everything before is written.
+    reached: Reached
+    /// Blocks so far, and how many of them started in the wrong place.
+    blocks: u64
+    misses: u64
+    trouble: Option<std.os.Errno>
+}
+
+priv linear struct Relay { lane: bsed.lane.Lane, common: std.sync.Mutex<Common> }
+
+/// Runs the script of `m` on part of a file. If that can't go on, for whatever reason, the rest is left
+/// to the caller.
+pub fn run(m: bsed.machine.Machine, t: Track) -> Reached needs { std.os.Libc, std.tasks.Tasks, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { std.os.Errno } {
+    let n = t.to - t.from
+    let start = Reached { at: t.from, open: false }
+    let workers = std.num.min(std.num.min(std.os.cpu_count(), MOST_WORKERS), n / SMALLEST / 2)
+    if workers < 2 { return start }
+    let block = std.num.clamp(n / workers / 8, SMALLEST, LARGEST)
+    let lane = bsed.lane.Lane.new((n + block - 1) / block, workers)
+    let common = Common { ready: Vec.from_fn(lane.slots) { _ => .None }, free: [], reached: start, blocks: 0, misses: 0, trouble: .None }
+    let q = Relay { lane: move lane, common: std.sync.Mutex.new(move common) }
+    let _ = std.tasks.run_workers(workers) { _ =>
+        let w = m.fork()
+        q.work(t, block, mut w)
+    }
+    let Relay { lane, common } = move q
+    lane.close()
+    let left = common.into_inner()
+    if left.trouble is .Some(e) { return fail e }
+    left.reached
+}
+
+/// What one thread does.
+priv fn Relay.work(q: Relay, t: Track, block: u64, mut w: bsed.machine.Machine) needs { std.os.Libc, std.tasks.Tasks, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } {
+    while q.lane.claim() is .Some(i) {
+        // One byte more in front tells whether a line starts right there.
+        let from = t.from + i * block - (if i > 0 { 1 } else { 0 })
+        let d = Done { page: q.common.with { mut x => x.free.pop() ?? bsed.page.Page.new() }, marks: [], stop: std.num.min(t.from + (i + 1) * block, t.to), end: 0, open: false, good: false }
+        if try { w.leg(t.raw, from, d.stop, i > 0, [], mut d.marks)? } is .Ok(r) {
+            d.end = r.at
+            d.open = r.open
+            d.good = true
+        }
+        w.give(mut d.page)
+        let slot = q.lane.slot(i)
+        let mine: Option<Done> = .Some(move d)
+        q.common.with { mut x => x.ready[slot] = mine.take() }
+        if q.lane.finish(i) { q.hand_over(t, i, mut w) }
+    }
+}
+
+/// Writes finished blocks from block `first` on until the next one isn't.
+priv fn Relay.hand_over(q: Relay, t: Track, first: u64, mut w: bsed.machine.Machine) needs { std.os.Libc, std.tasks.Tasks, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } {
+    let i = first
+    loop {
+        let slot = q.lane.slot(i)
+        let now = Reached { at: 0, open: false }
+        let taken = q.common.with { mut x =>
+            now = x.reached
+            x.ready[slot].take()
+        }
+        let .Some(d) = move taken else { return }
+        let missed = false
+        if !q.lane.is_stopped() {
+            if try { d.add(t, mut w, mut now, mut missed)? } is .Err(e) {
+                q.lane.stop()
+                q.common.with { mut x => x.trouble = .Some(e) }
+            } else if !d.good { q.lane.stop() }
+        }
+        let mine: Option<Done> = .Some(move d)
+        let useless = q.common.with { mut x =>
+            x.reached = now
+            x.blocks += 1
+            if missed { x.misses += 1 }
+            if mine.take() is .Some(d) { x.free.push(d.page) }
+            x.misses > 2 && 2 * x.misses > x.blocks
+        }
+        // Doing most of it again takes longer than one at a time.
+        if useless { q.lane.stop() }
+        if !q.lane.pass(i) { return }
+        i += 1
+    }
+}
+
+/// Writes a block that follows on what was `reached`, as far as that is known. `missed` if cycles never
+/// started in the same place.
+priv fn Done.add(mut d: Done, t: Track, mut w: bsed.machine.Machine, mut reached: Reached, mut missed: bool) needs { std.os.Libc, std.tasks.Tasks, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { std.os.Errno } {
+    // Cycles of the block before may have gone over all of it.
+    if !d.good || reached.at >= d.end { return }
+    let from = d.printed_at(reached.at)
+    if from.is_none() {
+        let more: Vec<Mark> = []
+        let r = try { w.leg(t.raw, reached.at, d.stop, false, d.marks, mut more)? }
+        let page = bsed.page.Page.new()
+        w.give(mut page)
+        let .Ok(r) = r else {
+            d.good = false
+            return
+        }
+        std.os.write_raw_all(t.out, page.view())?
+        reached = r
+        from = d.printed_at(reached.at)
+        if from.is_none() {
+            missed = true
+            return
+        }
+    }
+    let .Some(k) = from else { return }
+    std.os.write_raw_all(t.out, d.page.d.view_range(k, d.page.len))?
+    reached = Reached { at: d.end, open: d.open }
+}
+
+/// How much had been printed when a cycle started at offset `at`, if one did.
+priv fn Done.printed_at(d: Done, at: u64) -> Option<u64> {
+    for m in d.marks { if m.at == at { return .Some(m.printed) } }
+    .None
+}
