@@ -1,0 +1,449 @@
+/// Automata that note where groups start and end while they look for the end of a match.
+///
+/// A state is a list of the ways to go on, best first. The best way is the one that takes the first
+/// branch at every fork, as with the C library. Where groups started and ended on a way is in one
+/// of several rows of slots, which ways share for as long as they agree. What a way has just
+/// passed only goes into a row once it takes another byte, since most ways don't get that far. So
+/// most steps leave every slot alone, and then a step is no more than a table lookup.
+namespace bsed.tagged
+
+/// Table entries. `STEP` is for steps that change slots, by their place in `steps`. The others are
+/// as in [[bsed.auto]].
+const STEP: u32 = 0x8000_0000
+const DEAD: u32 = 0xFFFF_FFFE
+const UNKNOWN: u32 = 0xFFFF_FFFF
+const STRANGE: u32 = 0xFFFF_FFFD
+const PERHAPS: u32 = 0x4000_0000
+const SURE: u32 = 0x2000_0000
+/// There is a match if the text ends here. That can wait until it does.
+const LAST: u32 = 0x1000_0000
+const ROW: u32 = 0x0FFF_FFFF
+
+const TAIL: u32 = 1 << 24
+/// Where the table starts over.
+const FULL: u64 = 1 << 20
+/// More ways than this at once take too long.
+const MOST_WAYS: u64 = 48
+/// Enough for a new row for every way while the old ones are still in use.
+const ROWS: u64 = 2 * MOST_WAYS
+const MOST_GROUPS: u32 = 15
+const NOWHERE: u64 = std.u64.MAX
+
+/// Slots to set and to empty, a bit each.
+@derive(Copy)
+priv struct Marks { set: u32, clear: u32 }
+
+const NO_MARKS: Marks = Marks { set: 0, clear: 0 }
+
+/// A way on: a state of the graph, or the rest of a character. Its groups are in row `row`, but for
+/// the changes `due` right here. While a step is worked out, `row` is still that from before, and
+/// `past` the changes that were due there.
+@derive(Copy)
+priv struct Way { item: u32, row: u32, due: Marks, past: Marks }
+
+/// Copies a row with changes.
+@derive(Copy)
+priv struct Move { to: u32, from: u32, marks: Marks }
+
+@derive(Copy)
+priv struct Step { entry: u32, from: u32, upto: u32 }
+
+/// How a match ends: the row its groups are in, but for the last changes.
+@derive(Copy)
+priv struct Hit { row: u32, due: Marks }
+
+const NO_HIT: Hit = Hit { row: std.u32.MAX, due: NO_MARKS }
+
+pub struct Tagged {
+    /// Made for a pattern, and fit for it.
+    pub ready: bool
+    pub fits: bool
+    /// Knows how to sort bytes, and about parts of characters.
+    a: bsed.auto.Auto
+    /// Slots in a row.
+    slots: u64
+    table: Vec<u32>
+    side: Vec<bsed.nfa.Side>
+    bounds: Vec<u32>
+    /// The ways of each state. Their `past` is empty.
+    ways: Vec<Way>
+    /// By state, for each side.
+    hits: Vec<[Hit; 4]>
+    twin: Vec<u32>
+    known: Map<u64, u32>
+    steps: Vec<Step>
+    moves: Vec<Move>
+    /// The first state after each side.
+    starts: [u32; 4]
+    seen: Vec<u32>
+    stamp: u32
+    stack: Vec<(u32, Marks)>
+    fresh: Vec<Way>
+    /// All rows, and the slots of the last match.
+    at: Vec<u64>
+    kept: Vec<u64>
+}
+
+/// One that isn't for any pattern yet.
+pub fn Tagged.blank() -> Tagged {
+    Tagged {
+        ready: false, fits: false, a: bsed.auto.Auto.blank(), slots: 0, table: [], side: [], bounds: [], ways: [], hits: [], twin: [], known: Map.new(),
+        steps: [], moves: [], starts: [UNKNOWN; 4], seen: [], stamp: 0, stack: [], fresh: [], at: [], kept: [],
+    }
+}
+
+/// Makes a blank one ready for `n`. A byte `edge` ends the text.
+@cold
+pub fn Tagged.prepare(mut t: Tagged, n: bsed.nfa.Nfa, l: bsed.locale.Locale, wordy: bool, edge: u32) needs { bsed.locale.C } {
+    t.ready = true
+    t.fits = n.groups <= MOST_GROUPS && !n.has_maybe && !n.has_rounds
+    if !t.fits { return }
+    t.a.prepare(n, l, wordy, false, false, edge)
+    t.slots = 2 * n.groups.to_u64()
+    t.bounds.push(0)
+    t.seen = Vec.filled(n.states.len(), 0)
+    t.kept = Vec.filled(t.slots, NOWHERE)
+    t.at = Vec.filled(t.slots * ROWS, NOWHERE)
+}
+
+priv fn Tagged.forget(mut t: Tagged) {
+    t.table.clear()
+    t.side.clear()
+    t.bounds.clear()
+    t.bounds.push(0)
+    t.ways.clear()
+    t.hits.clear()
+    t.twin.clear()
+    t.known = Map.new()
+    t.steps.clear()
+    t.moves.clear()
+    t.starts = [UNKNOWN; 4]
+}
+
+priv fn Tagged.begin(mut t: Tagged) {
+    t.stamp += 1
+    if t.stamp == std.u32.MAX {
+        for x in mut t.seen { x = 0 }
+        t.stamp = 1
+    }
+}
+
+@inline(always)
+priv fn mark(m: Marks, slot: u32) -> Marks { Marks { set: m.set | (1u32 << slot), clear: m.clear & ~(1u32 << slot) } }
+
+/// Adds the ways on from `x`, best first, that all have `row` and `past`. Conditions that depend on
+/// what comes next stay as they are, unless that is known.
+priv fn Tagged.reach(mut t: Tagged, n: bsed.nfa.Nfa, x: u32, prev: bsed.nfa.Side, next: Option<bsed.nfa.Side>, row: u32, due: Marks, past: Marks, mut out: Vec<Way>) {
+    t.stack.push((x, due))
+    while t.stack.try_pop() is .Some((y, m)) {
+        if t.seen[y.to_u64()] == t.stamp { continue }
+        t.seen[y.to_u64()] = t.stamp
+        let s = n.states[y.to_u64()]
+        match s.op {
+            .Split => {
+                t.stack.push((s.alt, m))
+                t.stack.push((s.next, m))
+            }
+            .Open => {
+                let g = 2 * (s.arg - 1)
+                let k = mark(m, g)
+                t.stack.push((s.next, Marks { set: k.set & ~(2u32 << g), clear: k.clear | (2u32 << g) }))
+            }
+            .Close | .CloseMaybe => t.stack.push((s.next, mark(m, 2 * (s.arg - 1) + 1)))
+            .Assert => {
+                match next {
+                    .Some(k) => if bsed.nfa.holds(s.arg, prev, k, n.multiline) { t.stack.push((s.next, m)) }
+                    .None => {
+                        let can: u64 = 0
+                        for k in bsed.auto.SIDES { if bsed.nfa.holds(s.arg, prev, k, n.multiline) { can += 1 } }
+                        if can == 4 { t.stack.push((s.next, m)) } else if can > 0 { out.push(Way { item: y, row, due: m, past }) }
+                    }
+                }
+            }
+            _ => out.push(Way { item: y, row, due: m, past })
+        }
+    }
+}
+
+/// The state before anything is read.
+@cold
+priv fn Tagged.first(mut t: Tagged, n: bsed.nfa.Nfa, side: bsed.nfa.Side) -> u32 needs { bsed.locale.C } {
+    t.begin()
+    let ways: Vec<Way> = []
+    t.reach(n, n.start, side, .None, 0, NO_MARKS, NO_MARKS, mut ways)
+    t.settle(n, side, ways)
+}
+
+/// Works out the step from the state in row `row` of the table with byte `b`.
+@cold
+priv fn Tagged.work_out(mut t: Tagged, n: bsed.nfa.Nfa, row: u32, b: u8) -> u32 needs { bsed.locale.C } {
+    if t.a.puzzled && b >= 0x80 { return STRANGE }
+    if b == t.a.edge { return DEAD }
+    let side = t.a.side_of(b)
+    let s = (row >> t.a.shift).to_u64()
+    let old = t.side[s]
+    // What conditions say about this byte.
+    let before: Vec<Way> = []
+    t.begin()
+    for i in t.bounds[s]..t.bounds[s + 1] {
+        let w = t.ways[i.to_u64()]
+        if w.item < TAIL {
+            if n.states[w.item.to_u64()].op == .Assert {
+                t.reach(n, w.item, old, .Some(side), w.row, w.due, NO_MARKS, mut before)
+                continue
+            }
+            if t.seen[w.item.to_u64()] == t.stamp { continue }
+            t.seen[w.item.to_u64()] = t.stamp
+        }
+        before.push(w)
+    }
+    let ways: Vec<Way> = []
+    t.begin()
+    for w in before {
+        match t.a.after(n, w.item, b) {
+            .Dies => {}
+            .Goes { state } => t.reach(n, state, side, .None, w.row, NO_MARKS, w.due, mut ways)
+            .Waits { tail } => {
+                let is_new = true
+                for v in ways { if v.item == tail { is_new = false } }
+                if is_new { ways.push(Way { item: tail, row: w.row, due: NO_MARKS, past: w.due }) }
+            }
+        }
+    }
+    if ways.is_empty() { return DEAD }
+    if ways.len() > MOST_WAYS {
+        t.fits = false
+        return DEAD
+    }
+    let from = t.moves.len().to_u32()
+    t.place(mut ways)
+    let entry = t.settle(n, side, ways)
+    if t.moves.len().to_u32() == from { return entry }
+    t.steps.push(Step { entry, from, upto: t.moves.len().to_u32() })
+    STEP | (t.steps.len().to_u32() - 1)
+}
+
+/// Gives every way a row that has what is past for it, and adds the moves for that.
+priv fn Tagged.place(mut t: Tagged, mut ways: Vec<Way>) {
+    // Rows that some way needs as they are, or that are still to be copied.
+    let taken: [bool; 96] = [false; 96]
+    let kept: [bool; 96] = [false; 96]
+    for w in ways {
+        taken[w.row.to_u64()] = true
+        if is_none(w.past) { kept[w.row.to_u64()] = true }
+    }
+    let inside: Vec<Move> = []
+    for i in 0..ways.len() {
+        let w = ways[i]
+        if is_none(w.past) { continue }
+        let to = w.row
+        if kept[w.row.to_u64()] {
+            to = 0
+            while taken[to.to_u64()] { to += 1 }
+            taken[to.to_u64()] = true
+            t.moves.push(Move { to, from: w.row, marks: w.past })
+        } else {
+            // Nobody else reads the old row after this.
+            kept[to.to_u64()] = true
+            inside.push(Move { to, from: to, marks: w.past })
+        }
+        for k in i..ways.len() {
+            if ways[k].row == w.row && ways[k].past.set == w.past.set && ways[k].past.clear == w.past.clear {
+                // Rows from before are at most 95, so this can't be mistaken for one.
+                ways[k] = Way { item: ways[k].item, row: to + 1000, due: ways[k].due, past: NO_MARKS }
+            }
+        }
+    }
+    for w in mut ways { if w.row >= 1000 { w.row -= 1000 } }
+    for m in inside { t.moves.push(m) }
+}
+
+@inline
+priv fn is_none(m: Marks) -> bool { m.set | m.clear == 0 }
+
+@inline
+priv fn is_same(a: Marks, b: Marks) -> bool { a.set == b.set && a.clear == b.clear }
+
+/// Finds the state that has these ways, or makes it.
+priv fn Tagged.settle(mut t: Tagged, n: bsed.nfa.Nfa, side: bsed.nfa.Side, ways: Vec<Way>) -> u32 {
+    let kept: bsed.nfa.Side = .Other
+    for w in ways { if w.item < TAIL && n.states[w.item.to_u64()].op == .Assert { kept = side } }
+    let h = bsed.auto.mix(7, bsed.auto.index_of(kept))
+    for w in ways { h = bsed.auto.mix(bsed.auto.mix(h, w.item.to_u64() << 32 | w.row.to_u64()), w.due.set.to_u64() << 32 | w.due.clear.to_u64()) }
+    let first = t.known.lookup(h) ?? UNKNOWN
+    let i = first
+    while i != UNKNOWN {
+        if t.side[i.to_u64()] == kept && t.has_ways(i.to_u64(), ways) { return t.entry(i) }
+        i = t.twin[i.to_u64()]
+    }
+    let made = t.hits.len().to_u32()
+    for w in ways { t.ways.push(Way { item: w.item, row: w.row, due: w.due, past: NO_MARKS }) }
+    t.bounds.push(t.ways.len().to_u32())
+    t.side.push(kept)
+    t.twin.push(first)
+    t.known.insert(h, made)
+    for _ in 0..(1u32 << t.a.shift) { t.table.push(UNKNOWN) }
+    let hits: [Hit; 4] = [NO_HIT; 4]
+    for k in 0..4u64 { hits[k] = t.find_hit(n, kept, bsed.auto.SIDES[k], ways) }
+    t.hits.push(hits)
+    t.entry(made)
+}
+
+priv fn Tagged.has_ways(t: Tagged, i: u64, ways: Vec<Way>) -> bool {
+    let from = t.bounds[i].to_u64()
+    if t.bounds[i + 1].to_u64() - from != ways.len() { return false }
+    for k in 0..ways.len() {
+        let w = t.ways[from + k]
+        if w.item != ways[k].item || w.row != ways[k].row || !is_same(w.due, ways[k].due) { return false }
+    }
+    true
+}
+
+/// The best way that ends here if `next` comes next.
+priv fn Tagged.find_hit(mut t: Tagged, n: bsed.nfa.Nfa, prev: bsed.nfa.Side, next: bsed.nfa.Side, ways: Vec<Way>) -> Hit {
+    t.begin()
+    for w in ways {
+        if w.item == 0 { return Hit { row: w.row, due: w.due } }
+        if w.item >= TAIL || n.states[w.item.to_u64()].op != .Assert { continue }
+        let more: Vec<Way> = []
+        t.reach(n, w.item, prev, .Some(next), w.row, w.due, NO_MARKS, mut more)
+        for v in more { if v.item == 0 { return Hit { row: v.row, due: v.due } } }
+    }
+    NO_HIT
+}
+
+/// What the table says for going to state `i`.
+priv fn Tagged.entry(t: Tagged, i: u32) -> u32 {
+    let h = t.hits[i.to_u64()]
+    let some = false
+    let same = true
+    for k in 1..4u64 {
+        if h[k].row != NO_HIT.row { some = true }
+        if h[k].row != h[0].row || !is_same(h[k].due, h[0].due) { same = false }
+    }
+    let flag: u32 = if same { if some { SURE } else { 0 } } else if some { PERHAPS } else { LAST }
+    (i << t.a.shift) | flag
+}
+
+/// How a match in the state `s` ends if `side` is next.
+@inline(always)
+priv fn Tagged.hit(t: Tagged, s: u32, side: bsed.nfa.Side) -> Hit { t.hits[((s & ROW) >> t.a.shift).to_u64()][bsed.auto.index_of(side)] }
+
+/// Changes rows as a step wants it at position `i`.
+@inline @overflow(wrap)
+priv fn Tagged.change(mut t: Tagged, from: u32, upto: u32, i: u64) {
+    for k in from..upto {
+        let m = t.moves[k.to_u64()]
+        let to = m.to.to_u64() * t.slots
+        let old = m.from.to_u64() * t.slots
+        if to != old { for r in 0..t.slots { t.at[to + r] = t.at[old + r] } }
+        let s = m.marks.set
+        while s != 0 {
+            t.at[to + s.trailing_zeros().to_u64()] = i
+            s &= s - 1
+        }
+        let c = m.marks.clear
+        while c != 0 {
+            t.at[to + c.trailing_zeros().to_u64()] = NOWHERE
+            c &= c - 1
+        }
+    }
+}
+
+/// Keeps the slots of a match that ended at `i`.
+@inline
+priv fn Tagged.keep(mut t: Tagged, h: Hit, i: u64) {
+    let from = h.row.to_u64() * t.slots
+    for r in 0..t.slots {
+        let bit = 1u32 << r.to_u32()
+        t.kept[r] = if h.due.set & bit != 0 { i } else if h.due.clear & bit != 0 { NOWHERE } else { t.at[from + r] }
+    }
+}
+
+/// Follows the table while no slot changes and it's clear whether there is a match.
+@inline(always) @overflow(wrap)
+priv fn follow(t: [u32], c: [u8; 256], d: [u8], mut i: u64, end: u64, mut state: u32, mut last: u64, mut lasts: u32) -> u32 requires end <= d.len() {
+    let at = i
+    let s = state
+    let y = s
+    while at < end {
+        y = t[(s & ROW).to_u64() + c[d[at].to_u64()].to_u64()]
+        if y >= SURE {
+            if y >= PERHAPS { break }
+            last = at + 1
+            lasts = y
+        }
+        s = y
+        at += 1
+    }
+    i = at
+    state = s
+    y
+}
+
+/// Finds the end of the longest match that starts at `from`, as [[bsed.auto.Auto.longest]] does, and
+/// fills `groups` with where each group starts and ends.
+pub fn Tagged.longest(mut t: Tagged, n: bsed.nfa.Nfa, d: [u8], from: u64, end: u64, prev: bsed.nfa.Side, mut groups: Vec<u64>) -> u64 needs { bsed.locale.C } {
+    if t.table.len() > FULL { t.forget() }
+    let k = bsed.auto.index_of(prev)
+    if t.starts[k] == UNKNOWN { t.starts[k] = t.first(n, prev) }
+    for r in 0..t.slots { t.at[r] = NOWHERE }
+    let s = t.starts[k]
+    let last = NOWHERE
+    let hit = NO_HIT
+    // The slots of the match that ended last are in `kept` already.
+    let is_kept = false
+    if s >= SURE {
+        hit = t.hit(s, if from < end { t.a.side_of(d[from]) } else { .Edge })
+        if hit.row != NO_HIT.row { last = from }
+    }
+    let i = from
+    while i < end {
+        let before = last
+        let lasts = s
+        let y = follow(t.table.view_of(), t.a.classes, d, mut i, end, mut s, mut last, mut lasts)
+        if last != before {
+            hit = t.hit(lasts, .Other)
+            is_kept = false
+        }
+        if i >= end { break }
+        if y == UNKNOWN {
+            y = t.work_out(n, s & ROW, d[i])
+            t.table[(s & ROW).to_u64() + t.a.classes[d[i].to_u64()].to_u64()] = y
+        }
+        if y == DEAD { break }
+        if y == STRANGE { return bsed.auto.UNSURE }
+        if y & STEP != 0 {
+            if last != NOWHERE && !is_kept {
+                t.keep(hit, last)
+                is_kept = true
+            }
+            let w = t.steps[(y & ~STEP).to_u64()]
+            t.change(w.from, w.upto, i)
+            y = w.entry
+        }
+        i += 1
+        s = y
+        if y >= SURE {
+            let h = t.hit(y, if i < end { t.a.side_of(d[i]) } else { .Edge })
+            if h.row != NO_HIT.row {
+                last = i
+                hit = h
+                is_kept = false
+            }
+        }
+    }
+    if !t.fits { return bsed.auto.UNSURE }
+    // Some only match where the text ends.
+    if s & LAST != 0 && (i == end || d[i].to_u32() == t.a.edge) {
+        last = i
+        hit = t.hit(s, .Edge)
+        is_kept = false
+    }
+    if last == NOWHERE { return NOWHERE }
+    if !is_kept { t.keep(hit, last) }
+    groups[0] = from
+    groups[1] = last
+    for r in 0..t.slots { groups[r + 2] = t.kept[r] }
+    last
+}

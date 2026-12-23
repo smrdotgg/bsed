@@ -29,6 +29,9 @@ priv fn Stream.write(s: Stream, d: [u8], what: str) needs { std.os.Libc } fails 
     if try { std.os.write_raw_all(s.raw, d)? } is .Err(e) { return fail Broken { what: what.clone(), name: s.name.clone(), errno: e } }
 }
 
+/// Tells about trouble with a large write.
+pub fn Stream.broken(s: Stream, e: std.os.Errno) -> bsed.fault.Fault needs { bsed.locale.C } { bsed.fault.Fault.io("couldn't flush ", s.name.view_of(), "", e) }
+
 /// Writes what has been collected.
 pub fn Stream.flush(mut s: Stream) needs { std.os.Libc } fails { Broken } {
     s.write(s.d.view_of(), "couldn't flush ")?

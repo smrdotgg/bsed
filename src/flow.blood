@@ -224,6 +224,8 @@ pub fn run(mut stages: Vec<Stage>, mut rx: Vec<bsed.regex.Regex>, mut ranges: Ve
 /// Does its part on the lines `d[from..to]`. False if they stay as they are.
 priv fn Stage.work(mut s: Stage, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, mut t: Tools, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) -> bool needs { bsed.locale.C } {
     let p = Picker.new(from, to)
+    if s.guard < NONE { rx[s.guard.to_u64()].begin(false) }
+    if s.until < NONE { rx[s.until.to_u64()].begin(false) }
     let r = bsed.regex.Span { from, to }
     // Everything before is in `out` in its new form.
     let copied = from
@@ -319,7 +321,7 @@ priv fn fill(mut r: bsed.regex.Regex, mut t: Tools, which: u64, d: [u8], m: bsed
         out.push(f.text.view_of(), 0, f.len)
         return
     }
-    if f.has_groups { r.track(d, bsed.regex.line_start(d, m.from, t.delim), std.bytes.find_byte(d, m.to, to, t.delim), m, mut t.groups) } else {
+    if f.has_groups { r.track_line(d, m, to, mut t.groups) } else {
         t.groups.clear()
         t.groups.push(m.from)
         t.groups.push(m.to)
@@ -345,6 +347,7 @@ priv fn fill(mut r: bsed.regex.Regex, mut t: Tools, which: u64, d: [u8], m: bsed
 priv fn edit(mut r: bsed.regex.Regex, mut t: Tools, which: u64, show: Show, d: [u8], from: u64, to: u64, mut copied: u64, mut out: bsed.page.Page) -> bool needs { bsed.locale.C } {
     let number = t.fillings[which].number
     let every = t.fillings[which].every
+    r.begin(t.fillings[which].has_groups)
     let c = bsed.hunt.FRESH
     let m = bsed.regex.Span { from, to: from }
     let at = from

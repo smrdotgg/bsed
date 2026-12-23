@@ -104,8 +104,10 @@ priv fn Builder.emit(mut b: Builder, p: bsed.syntax.Pattern, x: u32, next: u32, 
             to
         }
         .Group => {
-            if maybe { b.has_maybe = true }
-            let close = b.push(if maybe { .CloseMaybe } else { .Close }, n.a, next, 0)
+            // A group that always takes something doesn't care.
+            let is_loose = maybe && may_be_empty(p, n.kids[0])
+            if is_loose { b.has_maybe = true }
+            let close = b.push(if is_loose { .CloseMaybe } else { .Close }, n.a, next, 0)
             let inner = b.emit(p, n.kids[0], close, false)
             b.push(.Open, n.a, inner, 0)
         }

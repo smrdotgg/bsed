@@ -1,0 +1,193 @@
+/// Many blocks of lines at once, each by a thread of its own, with the results in order.
+namespace bsed.crew
+
+/// How much a thread takes at once.
+const BLOCK: u64 = 1 << 18
+/// What it first reads beyond that to find the end of its last line.
+const MORE: u64 = 1 << 12
+/// Even two threads aren't worth it for less.
+pub const LEAST: u64 = 4 * BLOCK
+const MOST_WORKERS: u64 = 16
+
+/// The part of an open file to work on. It has whole lines only.
+pub struct Part { pub raw: i32, pub from: u64, pub to: u64 }
+
+/// What went wrong, and whether that was with reading.
+pub struct Trouble { pub reading: bool, pub errno: std.os.Errno }
+
+/// A finished block: what is to be written is `page.d[from..to]`.
+priv struct Done { page: bsed.page.Page, from: u64, to: u64 }
+
+/// Finished blocks that wait for their turn, and pages that wait for a block.
+priv struct Waiting {
+    ready: Vec<Option<Done>>
+    /// The block that goes out next.
+    next: u64
+    writing: bool
+    free: Vec<bsed.page.Page>
+    trouble: Option<Trouble>
+}
+
+/// What the threads share.
+priv linear struct Crew {
+    waiting: std.sync.Mutex<Waiting>
+    out: i32
+    blocks: u64
+    claim: std.sync.Atomic<u64>
+    lines: std.sync.Atomic<u64>
+    failed: std.sync.Atomic<bool>
+    /// Finished blocks only pile up while an earlier one isn't done. A permit comes before a block,
+    /// so the earliest one always has one.
+    permits: std.sync.Semaphore
+}
+
+/// Everything that a thread needs for itself.
+priv struct Worker {
+    stages: Vec<bsed.flow.Stage>
+    regexes: Vec<bsed.regex.Regex>
+    ranges: Vec<bsed.script.Range>
+    tools: bsed.flow.Tools
+    text: bsed.page.Page
+    front: bsed.page.Page
+    back: bsed.page.Page
+}
+
+/// How many threads to use for a part. One if it isn't worth it.
+pub fn size_for(p: Part) -> u64 needs { std.os.Libc } {
+    let n = p.to - p.from
+    if n < LEAST { return 1 }
+    std.num.min(std.num.min(std.os.cpu_count(), MOST_WORKERS), n / BLOCK / 2)
+}
+
+/// Runs the stages on a part of a file and writes the result to `out`. Returns the number of lines
+/// if `counts` says so.
+pub fn run(p: Part, workers: u64, stages: Vec<bsed.flow.Stage>, regexes: Vec<bsed.regex.Regex>, tools: bsed.flow.Tools, out: i32, counts: bool) -> u64 needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C } fails { Trouble } {
+    let slots = 3 * workers
+    let q = Crew {
+        waiting: std.sync.Mutex.new(Waiting { ready: Vec.from_fn(slots) { _ => .None }, next: 0, writing: false, free: [], trouble: .None }),
+        out, blocks: (p.to - p.from + BLOCK - 1) / BLOCK,
+        claim: std.sync.Atomic.new(0u64), lines: std.sync.Atomic.new(0u64), failed: std.sync.Atomic.new(false),
+        permits: std.sync.Semaphore.new(slots),
+    }
+    let _ = std.tasks.run_workers(workers) { _ =>
+        let w = Worker {
+            stages: stages.clone(), regexes: regexes.clone(), ranges: [], tools: tools.clone(),
+            text: bsed.page.Page.new(), front: bsed.page.Page.new(), back: bsed.page.Page.new(),
+        }
+        q.work(p, mut w, counts)
+    }
+    let Crew { waiting, out: _, blocks: _, claim: _, lines, failed: _, permits: _ } = move q
+    let left = waiting.into_inner()
+    if std.mem.take(mut left.trouble) is .Some(t) { return fail t }
+    lines.load(.Relaxed)
+}
+
+/// What one thread does.
+priv fn Crew.work(q: Crew, p: Part, mut w: Worker, counts: bool) needs { std.os.Libc, bsed.locale.C } {
+    loop {
+        q.permits.acquire(1)
+        let i = q.claim.fetch_add(1, .Relaxed)
+        if i >= q.blocks || q.failed.load(.Relaxed) {
+            q.permits.release(1)
+            return
+        }
+        let from: u64 = 0
+        let to: u64 = 0
+        if try { read_block(p, i, w.tools.delim, mut w.text, mut from, mut to)? } is .Err(e) { q.give_up(Trouble { reading: true, errno: e }) }
+        if counts { let _ = q.lines.fetch_add(std.bytes.count_byte(w.text.d.view_range(from, to), w.tools.delim), .Relaxed) }
+        let changed = bsed.flow.run(mut w.stages, mut w.regexes, mut w.ranges, mut w.tools, w.text.d.view_of(), from, to, mut w.front, mut w.back)
+        let page = q.spare()
+        if changed {
+            std.mem.swap(mut page, mut w.front)
+            from = 0
+            to = page.len
+        } else { std.mem.swap(mut page, mut w.text) }
+        if q.finish(i, Done { page: move page, from, to }) { q.write_ready() }
+    }
+}
+
+/// Reads block `i`: the lines that start in its share of the part, but the first of them only for
+/// the first block. The others leave that to the block before, as they can't see where it starts.
+priv fn read_block(p: Part, i: u64, delim: u8, mut b: bsed.page.Page, mut from: u64, mut to: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    from = 0
+    to = 0
+    // One byte more in front tells whether a line starts right there.
+    let start = p.from + i * BLOCK - (if i > 0 { 1 } else { 0 })
+    let end = std.num.min(p.from + (i + 1) * BLOCK, p.to)
+    b.len = 0
+    extend(p, start, std.num.min(end + MORE, p.to), mut b)?
+    let own = std.num.min(end - start, b.len)
+    if i > 0 {
+        from = std.bytes.find_byte(b.d.view_of(), 0, own, delim) + 1
+        to = from
+        if from >= own { return }
+    }
+    let at = std.num.max(own, 1) - 1
+    loop {
+        let e = std.bytes.find_byte(b.d.view_of(), at, b.len, delim)
+        if e < b.len {
+            to = e + 1
+            return
+        }
+        let had = b.len
+        extend(p, start, std.num.min(start + 2 * had + MORE, p.to), mut b)?
+        // The file has become shorter.
+        if b.len == had { return }
+        at = had
+    }
+}
+
+/// Reads on up to offset `upto` of the file, where `b` starts at `start`.
+priv fn extend(p: Part, start: u64, upto: u64, mut b: bsed.page.Page) needs { std.os.Libc } fails { std.os.Errno } {
+    if start + b.len >= upto { return }
+    b.reserve(upto - start - b.len)
+    while start + b.len < upto {
+        let n = bsed.posix.read_at(p.raw, mut b.d.slice_mut(b.len, upto - start), start + b.len)?
+        if n == 0 { return }
+        b.len += n
+    }
+}
+
+priv fn Crew.spare(q: Crew) -> bsed.page.Page { q.waiting.with { mut x => x.free.pop() ?? bsed.page.Page.new() } }
+
+/// Stops everyone.
+@cold
+priv fn Crew.give_up(q: Crew, move t: Trouble) {
+    q.failed.store(true, .Relaxed)
+    let mine: Option<Trouble> = .Some(move t)
+    q.waiting.with { mut x => if x.trouble.is_none() { x.trouble = mine.take() } }
+}
+
+/// Puts a finished block in line. True if the caller has to write now.
+priv fn Crew.finish(q: Crew, i: u64, move d: Done) -> bool {
+    let mine: Option<Done> = .Some(move d)
+    q.waiting.with { mut x =>
+        let n = x.ready.len()
+        x.ready[i % n] = mine.take()
+        let turn = !x.writing && x.next == i
+        if turn { x.writing = true }
+        turn
+    }
+}
+
+/// Writes finished blocks until the next one isn't.
+priv fn Crew.write_ready(q: Crew) needs { std.os.Libc } {
+    let more = true
+    while more {
+        let taken = q.waiting.with { mut x =>
+            let at = x.next % x.ready.len()
+            x.ready[at].take()
+        }
+        if taken is .Some(d) && d.from < d.to && !q.failed.load(.Relaxed) {
+            if try { std.os.write_raw_all(q.out, d.page.d.view_range(d.from, d.to))? } is .Err(e) { q.give_up(Trouble { reading: false, errno: e }) }
+        }
+        more = q.waiting.with { mut x =>
+            if taken.take() is .Some(d) { x.free.push(d.page) }
+            x.next += 1
+            let more = x.ready[x.next % x.ready.len()].is_some()
+            x.writing = more
+            more
+        }
+        q.permits.release(1)
+    }
+}

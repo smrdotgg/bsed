@@ -63,6 +63,10 @@ pub struct Regex {
     scan: bsed.auto.Auto
     starts: bsed.auto.Auto
     tail: bsed.auto.Auto
+    /// The same with groups, the first for when `tags` is on.
+    tagged_line: bsed.tagged.Tagged
+    tagged_text: bsed.tagged.Tagged
+    tags: bool
     tracker: bsed.track.Tracker
     slow: bsed.slow.Slow
     /// Groups that the slow matcher found along with its last match.
@@ -112,7 +116,8 @@ pub fn Regex.new(d: [u8], o: Options, l: bsed.locale.Locale) -> Regex needs { bs
         empty: f.empty, at_start: f.at_start, at_end: f.at_end, way: .Each, literal, need, sieve,
         outer: if outer.len() > 1 { bsed.hunt.Sieve.new(outer) } else { .None },
         line: bsed.auto.Auto.blank(), text: bsed.auto.Auto.blank(), scan: bsed.auto.Auto.blank(),
-        starts: bsed.auto.Auto.blank(), tail: bsed.auto.Auto.blank(), tracker: bsed.track.Tracker.blank(),
+        starts: bsed.auto.Auto.blank(), tail: bsed.auto.Auto.blank(),
+        tagged_line: bsed.tagged.Tagged.blank(), tagged_text: bsed.tagged.Tagged.blank(), tags: false, tracker: bsed.track.Tracker.blank(),
         slow: bsed.slow.Slow.new(), found: Vec.filled(2 * (p.groups.to_u64() + 1), 0), has_found: false,
         waste: 0, marks: [], marked: NO_SPAN,
     }
@@ -246,9 +251,29 @@ pub fn Regex.track(mut r: Regex, d: [u8], lo: u64, hi: u64, m: Span, mut out: Ve
         for i in 0..count { out[i] = r.found[i] }
         return
     }
+    if !r.tagged_text.ready { r.tagged_text.prepare(r.n, r.l, r.wordy, 256) }
+    if r.tagged_text.fits && r.tagged_text.longest(r.n, d, m.from, hi, if m.from == lo { .Edge } else { r.before(r.text, d, m.from) }, mut out) == m.to { return }
     if !r.tracker.is_ready() { r.tracker.prepare(r.n, r.l, r.wordy) }
     if r.tracker.track(r.n, d, lo, hi, m.from, m.to, mut out) { return }
     let _ = r.slow.find(r.n, r.l, r.fold, d, lo, hi, m.from, r.has_back, mut out)
+}
+
+/// Comes before [[Regex.next]] for every new buffer. `tags` says whether [[Regex.track_line]] will be
+/// asked about matches.
+pub fn Regex.begin(mut r: Regex, tags: bool) needs { bsed.locale.C } {
+    r.forget()
+    r.tags = tags
+    if tags && !r.tagged_line.ready { r.tagged_line.prepare(r.n, r.l, r.wordy, edge_of(r.delim)) }
+}
+
+/// The same as [[Regex.track]] for a match that [[Regex.next]] just found.
+pub fn Regex.track_line(mut r: Regex, d: [u8], m: Span, to: u64, mut out: Vec<u64>) needs { bsed.locale.C } {
+    let count = 2 * (r.groups.to_u64() + 1)
+    if !r.has_found && r.tagged_line.fits {
+        while out.len() < count { out.push(0) }
+        if r.tagged_line.longest(r.n, d, m.from, to, r.before(r.line, d, m.from), mut out) == m.to { return }
+    }
+    r.track(d, line_start(d, m.from, r.delim), std.bytes.find_byte(d, m.to, to, r.delim), m, mut out)
 }
 
 /// Where the line around `at` starts.
@@ -349,7 +374,9 @@ priv fn Regex.next_head(mut r: Regex, d: [u8], from: u64, to: u64, mut c: bsed.h
             at = std.bytes.find_byte(d, at, to, r.delim) + 1
             continue
         }
-        let end = r.line.longest(r.n, d, at, to, .Edge)
+        let end = bsed.auto.UNSURE
+        if r.tags && r.tagged_line.fits { end = r.tagged_line.longest(r.n, d, at, to, .Edge, mut r.found) }
+        if r.tags && r.tagged_line.fits { r.has_found = end < bsed.auto.UNSURE } else { end = r.line.longest(r.n, d, at, to, .Edge) }
         if end < bsed.auto.UNSURE {
             m = Span { from: at, to: end }
             return true

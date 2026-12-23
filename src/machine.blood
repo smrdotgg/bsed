@@ -83,6 +83,8 @@ pub struct Machine {
     tools: bsed.flow.Tools
     front: bsed.page.Page
     back: bsed.page.Page
+    /// The last file that several threads could have worked on.
+    shared: u64
     /// Some input couldn't be read.
     failed: bool
 }
@@ -106,12 +108,12 @@ pub fn Machine.new(move o: Options, move s: bsed.script.Script, files: Vec<std.b
         pattern: bsed.space.Space.new(), hold: bsed.space.Space.new(), spare: std.bytes.Bytes.new(), spare_whole: true,
         ranges: Vec.filled(n, bsed.script.Range { phase: .Idle, end: 0 }), last: bsed.script.AGAIN, replaced: false, later: [], groups: [],
         readers: move readers, draft: .None, failed: false,
-        glides, counts, plan: bsed.plan.Plan.none(), tools: move tools, front: bsed.page.Page.new(), back: bsed.page.Page.new(),
+        glides, counts, plan: bsed.plan.Plan.none(), tools: move tools, front: bsed.page.Page.new(), back: bsed.page.Page.new(), shared: 0,
     }
 }
 
 /// Runs the script on all input and returns the exit code.
-pub fn Machine.run(mut m: Machine) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
+pub fn Machine.run(mut m: Machine) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
     let r = try { m.run_all()? }
     if r is .Err(_) {
         // What was printed so far still gets out.
@@ -121,7 +123,7 @@ pub fn Machine.run(mut m: Machine) -> u8 needs { std.os.Libc, std.sys.Process, s
     r?
 }
 
-priv fn Machine.run_all(mut m: Machine) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
+priv fn Machine.run_all(mut m: Machine) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
     m.open_outputs()?
     m.reset()
     if m.o.debug { m.trace_script()? }
@@ -259,7 +261,7 @@ priv fn Machine.next_line(mut m: Machine) -> bool needs { std.os.Libc, std.sys.R
 
 /// Runs the script on as many lines as possible at once, up to the next one that needs a cycle of
 /// its own.
-priv fn Machine.glide(mut m: Machine) needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
+priv fn Machine.glide(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C } fails { bsed.fault.Fault } {
     while m.input.raw >= 0 || m.input.at < m.input.end {
         let n = m.input.line + 1
         if n > m.plan.until || m.tools.settled {
@@ -267,6 +269,10 @@ priv fn Machine.glide(mut m: Machine) needs { std.os.Libc, bsed.locale.C } fails
             m.plan = bsed.plan.make(m.s, m.ranges, m.o.quiet, m.o.delim, n)
         }
         if !m.plan.good { return }
+        if m.shared != m.input.next && m.plan.is_free && m.plan.until == NOWHERE {
+            m.shared = m.input.next
+            m.share()?
+        }
         let end = match try { m.input.whole_lines(m.plan.minds_last)? } {
             .Ok(x) => x
             .Err(e) => return fail m.unreadable(e)
@@ -284,6 +290,20 @@ priv fn Machine.glide(mut m: Machine) needs { std.os.Libc, bsed.locale.C } fails
             settle(mut m.streams[m.main])?
         }
         m.input.pass(end, count)
+    }
+}
+
+/// Has several threads work on the rest of a large file, except for a last line that is different.
+priv fn Machine.share(mut m: Machine) needs { std.os.Libc, std.tasks.Tasks, bsed.locale.C } fails { bsed.fault.Fault } {
+    if m.main_open || m.streams[m.main].eager { return }
+    let .Some((from, to)) = m.input.rest(m.plan.minds_last, bsed.crew.LEAST) else { return }
+    let part = bsed.crew.Part { raw: m.input.raw, from, to }
+    let workers = bsed.crew.size_for(part)
+    if workers < 2 { return }
+    if try { m.streams[m.main].flush()? } is .Err(b) { return fail b.fault() }
+    match try { bsed.crew.run(part, workers, m.plan.stages, m.s.regexes, m.tools, m.streams[m.main].raw, m.counts)? } {
+        .Ok(lines) => m.input.skip_to(to, lines)
+        .Err(t) => return fail if t.reading { m.unreadable(t.errno) } else { m.streams[m.main].broken(t.errno) }
     }
 }
 

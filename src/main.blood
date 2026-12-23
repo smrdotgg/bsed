@@ -12,7 +12,7 @@ priv fn arguments() -> Vec<std.bytes.Bytes> needs { std.sys.Env } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc, bsed.locale.C, bsed.posix.Calls } {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks, bsed.locale.C, bsed.posix.Calls } {
         let program = std.sys.Env.arg0_bytes() ?? std.bytes.Bytes.new()
         match try { run(program)? } {
             .Ok(code) => code
@@ -26,7 +26,7 @@ pub fn main() -> u8 {
 }
 
 /// Does what the command line says and returns the exit code.
-priv fn run(program: std.bytes.Bytes) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
+priv fn run(program: std.bytes.Bytes) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Env, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
     let l = bsed.locale.Locale.from_env()
     let line = bsed.cli.read(arguments())
     match line.task {

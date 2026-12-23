@@ -119,7 +119,7 @@ priv fn Tracker.walk(mut t: Tracker, n: bsed.nfa.Nfa, d: [u8], lo: u64, from: u6
     }
     loop {
         let s = t.path[i - from]
-        let row = ((s & bsed.auto.ROW) / t.auto.width).to_u64()
+        let row = ((s & bsed.auto.ROW) >> t.auto.shift).to_u64()
         let at = (row * t.spot_count + t.spots[x.to_u64()].to_u64()) * t.per_spot
         let prev: bsed.nfa.Side = if i == lo { .Edge } else if i == from { n.outside(t.auto.side_of(d[i - 1])) } else { t.auto.side_of(d[i - 1]) }
         if n.has_conditions { at += side_number(prev) }
@@ -174,7 +174,7 @@ priv fn side_number(s: bsed.nfa.Side) -> u64 {
 /// has gone the first way already.
 @cold
 priv fn Tracker.decide(mut t: Tracker, n: bsed.nfa.Nfa, s: u32, x: u32, prev: bsed.nfa.Side) -> u32 {
-    let next = t.auto.side[((s & bsed.auto.ROW) / t.auto.width).to_u64()]
+    let next = t.auto.side[((s & bsed.auto.ROW) >> t.auto.shift).to_u64()]
     let base = t.acts.len()
     t.stamp += 1
     t.queue.clear()

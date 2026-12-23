@@ -71,7 +71,7 @@ pub fn Input.begin(mut r: Input, raw: i32) {
 /// Goes back to where the open file starts, if it can.
 pub fn Input.rewind(mut r: Input) needs { std.os.Libc } {
     if r.raw < 0 { return }
-    bsed.posix.rewind(r.raw)
+    bsed.posix.go_to(r.raw, 0)
     r.at = 0
     r.lo = 0
     r.hi = 0
@@ -104,7 +104,7 @@ priv fn Input.fill(mut r: Input, keep: u64) needs { std.os.Libc } fails { std.os
         size = r.d.len() - PAD
         r.moves += 1
     }
-    let most = if r.careful && !bsed.posix.can_seek(r.raw) { 1 } else { std.num.min(size - r.end - 1, CHUNK) }
+    let most = if r.careful && bsed.posix.place(r.raw).is_none() { 1 } else { std.num.min(size - r.end - 1, CHUNK) }
     let n = bsed.posix.read(r.raw, mut r.d.slice_mut(r.end, r.end + most))?
     if n == 0 { r.ended = true }
     r.end += n
@@ -154,6 +154,37 @@ pub fn Input.whole_lines(mut r: Input, mind_last: bool) -> u64 needs { std.os.Li
         if r.ended { return r.at }
         r.fill(r.at)?
     }
+}
+
+/// The rest of the open file up to the end of its last line, or with `mind_last` up to where that
+/// starts, if this is a regular file with at least `least` bytes left.
+pub fn Input.rest(r: Input, mind_last: bool, least: u64) -> Option<(u64, u64)> needs { std.os.Libc } {
+    if r.raw < 0 || r.ended { return .None }
+    let .Ok(st) = try { bsed.posix.look(r.raw)? } else { return .None }
+    let size = std.num.max(std.sys.stat_size(st), 0).to_u64()
+    if size < least || !bsed.posix.is_regular(st) { return .None }
+    let from = bsed.posix.place(r.raw)? - (r.end - r.at)
+    if from + least > size { return .None }
+    // Lines are short, or this isn't for them.
+    let b = std.bytes.Bytes.zeroed(1 << 14)
+    let start = size - b.len()
+    let got: u64 = 0
+    while got < b.len() {
+        let .Ok(n) = try { bsed.posix.read_at(r.raw, mut b.slice_mut(got, b.len()), start + got)? } else { return .None }
+        if n == 0 { return .None }
+        got += n
+    }
+    let last = std.bytes.rfind_byte(b.view_of(), r.delim)?
+    if mind_last && last + 1 == b.len() { last = std.bytes.rfind_byte(b.view_range(0, last), r.delim)? }
+    .Some((from, start + last + 1))
+}
+
+/// Goes on at offset `at` of the open file, after `count` lines that were dealt with.
+pub fn Input.skip_to(mut r: Input, at: u64, count: u64) needs { std.os.Libc } {
+    bsed.posix.go_to(r.raw, at)
+    r.end = r.at
+    r.line += count
+    r.source = r.next
 }
 
 /// Goes on after lines that were dealt with.
