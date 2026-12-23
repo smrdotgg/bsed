@@ -250,6 +250,8 @@ pub fn Locale.is_word(l: Locale, c: u32) -> bool needs { C } { c == '_' || l.is(
 
 /// What an error number means.
 pub fn describe(code: i32) -> str needs { C } {
+    // Unless the script needed it, the C library doesn't know the language yet.
+    if std.os.target() is .Linux && C.setlocale(6, .None) is .Some(c) && (c.to_str() ?? "") == "C" { let _ = C.setlocale(6, .Some(c"")) }
     match C.strerror(code) {
         .Some(c) => c.to_str() ?? "Unknown error"
         .None => "Unknown error"

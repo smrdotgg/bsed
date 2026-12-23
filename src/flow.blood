@@ -154,7 +154,7 @@ pub fn Tools.new(s: bsed.script.Script, l: bsed.locale.Locale, delim: u8) -> Too
         }
     }
     let t = Tools {
-        upper: bsed.bulk.Table.new(up), lower: bsed.bulk.Table.new(down), are_bytes, are_ascii,
+        upper: if turns { bsed.bulk.Table.new(up) } else { bsed.bulk.Table.none() }, lower: if turns { bsed.bulk.Table.new(down) } else { bsed.bulk.Table.none() }, are_bytes, are_ascii,
         edits: s.edits.clone(), fillings: [], tables: [], maps: s.maps.clone(), wides: [], texts: [], l, delim, groups: [], spare: std.bytes.Bytes.new(), settled: false, line: 1,
     }
     for e in mut t.edits {
@@ -349,6 +349,9 @@ pub fn run(mut stages: Vec<Stage>, mut rx: Vec<bsed.regex.Regex>, mut ranges: Ve
     changed
 }
 
+/// So many bytes of lines are worth getting ready for.
+const MANY: u64 = 256
+
 /// Does its part on the lines `d[from..to]`. False if they stay as they are.
 priv fn Stage.work(mut s: Stage, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<bsed.script.Range>, mut t: Tools, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) -> bool needs { bsed.locale.C } {
     let p = Picker.new(from, to)
@@ -389,6 +392,18 @@ priv fn Stage.work(mut s: Stage, mut rx: Vec<bsed.regex.Regex>, mut ranges: Vec<
                 changed = true
                 let text = t.texts[s.command].view_of()
                 let at = r.from
+                if s.act != .Twice && s.act != .Instead && r.to - r.from >= MANY {
+                    out.push(d, copied, at)
+                    let line: [u8; 32] = [0; 32]
+                    let n: u64 = 1
+                    if s.act == .Blank { line[0] = t.delim } else {
+                        n = text.len()
+                        for i in 0..std.num.min(n, 32) { line[i] = text[i] }
+                        if s.act == .Before && n <= 32 { line[n - 1] = t.delim }
+                    }
+                    at = bsed.bulk.weave(d, at, r.to, if s.act == .Before { .Start } else { .After }, line, n, t.delim, mut out)
+                    copied = at
+                }
                 while at < r.to {
                     let end = bsed.regex.line_end(d, at, r.to, t.delim)
                     match s.act {
@@ -543,6 +558,16 @@ priv fn edit(mut r: bsed.regex.Regex, mut t: Tools, which: u64, show: Show, d: [
     let m = bsed.regex.Span { from, to: from }
     let at = from
     let any = false
+    if r.place is .Some(p) && number <= 1 && show == .All && t.fillings[which].constant && to - from >= MANY {
+        out.push(d, copied, from)
+        let f = t.fillings[which]
+        copied = bsed.bulk.weave(d, from, to, p, f.text.view_of(), f.len, t.delim, mut out)
+        if copied < to {
+            let rest = copied
+            let _ = edit_simply(mut r, t, which, d, rest, to, mut copied, mut out)
+        }
+        return true
+    }
     if number > 1 || show != .All {
         while at < to && r.next(d, at, to, mut c, mut m) {
             let end = bsed.regex.line_end(d, m.to, to, t.delim)
@@ -552,8 +577,31 @@ priv fn edit(mut r: bsed.regex.Regex, mut t: Tools, which: u64, show: Show, d: [
         }
         return any
     }
+    if r.is_fixed() && t.fillings[which].constant && t.fillings[which].len <= STEP { return edit_text(mut r, t, which, d, from, to, mut copied, mut out) }
     if (t.fillings[which].swap.is_some() || t.fillings[which].paint.is_some()) && r.bulk(every) is .Some(s) { return edit_in_bulk(mut r, mut t, which, s, d, from, to, mut copied, mut out) }
     edit_one_by_one(mut r, mut t, which, d, from, to, mut copied, mut out)
+}
+
+/// The same for one text that is replaced by another.
+priv fn edit_text(mut r: bsed.regex.Regex, t: Tools, which: u64, d: [u8], from: u64, to: u64, mut copied: u64, mut out: bsed.page.Page) -> bool needs { bsed.locale.C } {
+    let every = t.fillings[which].every
+    let n = t.fillings[which].len
+    let words = std.simd.u8x32.load_slice(t.fillings[which].text.view_of(), 0)
+    let c = bsed.hunt.FRESH
+    let m = bsed.regex.Span { from, to: from }
+    let at = from
+    let any = false
+    while at < to && r.next(d, at, to, mut c, mut m) {
+        any = true
+        out.push(d, copied, m.from)
+        at = r.replace(words, n, every, d, m.from, to, mut out)
+        copied = at
+        if at == m.from {
+            at = bsed.regex.line_end(d, at, to, t.delim)
+            let _ = edit_simply(mut r, t, which, d, m.from, at, mut copied, mut out)
+        }
+    }
+    any
 }
 
 /// How much is done one by one at least once something needs that.

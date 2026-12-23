@@ -158,9 +158,110 @@ pub fn Needle.next(n: Needle, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64
     }
 }
 
-/// Up to three sets that bytes in a row have to be in.
+/// After so many bytes with nothing to replace, it is better to look for the next place first and
+/// then copy everything before it together.
+const IDLE: u64 = 1024
+
+/// Adds `d[from..to]` with this text replaced by the first `n` bytes of `words`, at most as many as
+/// there are: everywhere, or only once in each line. There is one at `from`, the first in its line.
+/// Says up to where it got before it ran out of room, or of things to do. That's `from` if this is
+/// too close to the end of the buffer.
+@overflow(wrap)
+pub fn Needle.replace(x: Needle, words: simd<u8, 32>, n: u64, every: bool, delim: u8, d: [u8], from: u64, to: u64, mut out: bsed.page.Page) -> u64 requires from <= to && to <= d.len() {
+    let m = x.text.len()
+    if d.len() < STRIDE + m { return from }
+    out.reserve(LOT)
+    let base = out.len
+    let room = out.d.len() - base
+    let o = out.d.slice_mut(base, base + room)
+    let a = std.simd.u8x32.splat(x.text[x.k1])
+    let b = std.simd.u8x32.splat(x.text[x.k2])
+    let end = std.simd.u8x32.splat(delim)
+    // The same bytes three times, for the compiler to see that places which are good for one are for all.
+    let span = d.len() - m
+    let all = d[..span]
+    let one = d[x.k1..x.k1 + span]
+    let two = d[x.k2..x.k2 + span]
+    if all.len() < STRIDE || one.len() != all.len() || two.len() != all.len() || o.len() < 4 * STRIDE { return from }
+    let last = all.len() - STRIDE
+    let most = o.len() - 4 * STRIDE
+    let i = from
+    let w: u64 = 0
+    let stop = std.num.min(from + IDLE, to)
+    while i <= last && w <= most {
+        let span = std.num.min(std.num.min(last - i, most - w), stop - i) + STRIDE
+        let passed = copy_blocks(all[i..i + span], one[i..i + span], two[i..i + span], a, b, mut o[w..w + span])
+        i += passed
+        w += passed
+        let mask = ((std.simd.u8x32.load_slice(one, i) == a) & (std.simd.u8x32.load_slice(two, i) == b)).bitmask()
+        while mask != 0 && !x.is_at(d, i + mask.trailing_zeros().to_u64()) { mask &= mask - 1 }
+        if mask == 0 {
+            i += STRIDE
+            w += STRIDE
+            if i >= stop { break }
+            continue
+        }
+        let k = mask.trailing_zeros().to_u64()
+        i += k
+        w += k
+        if i >= to { break }
+        let start = i
+        let made = w
+        std.simd.u8x32.store_slice(words, mut o, w)
+        i += m
+        w += n
+        stop = std.num.min(i + IDLE, to)
+        if every { continue }
+        // The rest of the line stays as it is.
+        let rest: u32 = 0
+        while rest == 0 && i <= last && w <= most {
+            let v = std.simd.u8x32.load(all, i)
+            std.simd.u8x32.store(v, mut o, w)
+            rest = (v == end).bitmask()
+            i += STRIDE
+            w += STRIDE
+        }
+        if rest == 0 {
+            i = start
+            w = made
+            break
+        }
+        let over = STRIDE - 1 - rest.trailing_zeros().to_u64()
+        i -= over
+        w -= over
+        if i >= stop { break }
+    }
+    if i > to {
+        w -= i - to
+        i = to
+    }
+    out.len = base + w
+    i
+}
+
+/// Copies blocks of `d` to `o`, up to the first where `one` has `a` at the same offset as `two` has
+/// `b`, or the last that fits. That's copied as well. Says where it is. All are as long. This is a
+/// function of its own so that it has all registers.
+@inline(never) @overflow(wrap)
+priv fn copy_blocks(d: [u8], one: [u8], two: [u8], a: simd<u8, 32>, b: simd<u8, 32>, mut o: [u8]) -> u64 {
+    if d.len() < STRIDE || one.len() != d.len() || two.len() != d.len() || o.len() != d.len() { return 0 }
+    let end = d.len() - STRIDE
+    let j: u64 = 0
+    while j <= end {
+        std.simd.u8x32.store(std.simd.u8x32.load(d, j), mut o, j)
+        if ((std.simd.u8x32.load(one, j) == a) & (std.simd.u8x32.load(two, j) == b)).any() { return j }
+        j += STRIDE
+    }
+    j - STRIDE
+}
+
+/// Up to three sets that bytes at some distances from each other have to be in.
 pub struct Sieve {
     count: u64
+    /// How far from the start each of them is, and the largest of that. `tight` if it's 0, 1 and 2.
+    off: [u64; 3]
+    reach: u64
+    tight: bool
     sets: [[u64; 4]; 3]
     lo: [simd<u8, 32>; 3]
     hi: [simd<u8, 32>; 3]
@@ -173,68 +274,105 @@ pub struct Sieve {
 /// One without any sets, for patterns that have none to offer.
 pub fn Sieve.none() -> Sieve {
     let zero = std.simd.u8x32.splat(0)
-    Sieve { count: 0, sets: [[0; 4]; 3], lo: [zero; 3], hi: [zero; 3], odds: std.u64.MAX, is_exact: false }
+    Sieve { count: 0, off: [0; 3], reach: 0, tight: true, sets: [[0; 4]; 3], lo: [zero; 3], hi: [zero; 3], odds: std.u64.MAX, is_exact: false }
 }
 
 @inline(always)
 pub fn Sieve.is_some(s: Sieve) -> bool { s.count > 0 }
 
-/// Of `sets`, uses as many as are useful.
-pub fn Sieve.new(sets: Vec<[u64; 4]>) -> Sieve {
+/// For places where one byte after another is in one of `sets`. It looks at the
+/// first `fixed` of them, and then at those that say most.
+pub fn Sieve.new(sets: Vec<[u64; 4]>, fixed: u64) -> Sieve {
     let s = Sieve.none()
     if sets.is_empty() { return s }
     s.odds = 1_000_000
-    for set in sets {
-        if s.count == 3 { break }
-        let (lo, hi) = nibbles(set)
-        if s.count == 0 {
-            s.is_exact = true
-            for b in 0..256u64 { if (lo[b & 15] & hi[b >> 4] != 0) != has(set, b.to_u8()) { s.is_exact = false } }
+    let shares = sets.map { x => std.num.min(share_of(x), 1000) }
+    let chosen: Vec<bool> = Vec.filled(sets.len(), false)
+    for i in 0..std.num.min(sets.len(), 3) {
+        let k = i
+        if i >= fixed {
+            if i > 0 && s.odds <= RARE { break }
+            k = 0
+            for j in 1..sets.len() { if chosen[k] || !chosen[j] && shares[j] < shares[k] { k = j } }
+            if i > 0 && shares[k] > 900 { break }
         }
-        s.sets[s.count] = set
+        chosen[k] = true
+        s.odds = s.odds * shares[k] / 1000
+    }
+    for k in 0..sets.len() {
+        if !chosen[k] { continue }
+        let (lo, hi, kinds) = nibbles(sets[k])
+        // Kinds of rows only share a bit if there are more than bits.
+        if s.count == 0 { s.is_exact = kinds <= 8 }
+        if k != s.count { s.tight = false }
+        s.off[s.count] = k
+        s.reach = k
+        s.sets[s.count] = sets[k]
         s.lo[s.count] = std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(lo))
         s.hi[s.count] = std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(hi))
         s.count += 1
-        let part: u64 = 0
-        for b in 0..256u64 { if has(set, b.to_u8()) { part += share(b.to_u8()) } }
-        s.odds = s.odds * std.num.min(part, 1000) / 1000
     }
     s
 }
 
+/// Where set `i` is, with a `tight` that the compiler knows.
+@inline(always)
+priv fn Sieve.at(s: Sieve, i: u64, tight: bool) -> u64 { if tight { i } else { s.off[i] } }
+
+/// With so few in a million bytes, it takes less time to check them than to make them fewer.
+pub const RARE: u64 = 300
+
 @inline(always)
 priv fn has(s: [u64; 4], b: u8) -> bool { s[(b >> 6).to_u64()] >> (b & 63) & 1 == 1 }
 
+/// How many of a thousand bytes are in the set, or a thousand if it's more.
+priv fn share_of(set: [u64; 4]) -> u64 {
+    let sum: u64 = 0
+    for i in 0..4u64 {
+        let left = set[i]
+        while left != 0 && sum < 1000 {
+            sum += share((64 * i + left.trailing_zeros()).to_u8())
+            left &= left - 1
+        }
+    }
+    sum
+}
+
 /// Tables such that `lo[b & 15] & hi[b >> 4]` isn't 0 for any byte of the set, and is for most
-/// others.
-priv fn nibbles(set: [u64; 4]) -> ([u8; 16], [u8; 16]) {
+/// others. And how many kinds of rows the set has.
+priv fn nibbles(set: [u64; 4]) -> ([u8; 16], [u8; 16], u64) {
     let lo: [u8; 16] = [0; 16]
     let hi: [u8; 16] = [0; 16]
-    let rows: Vec<u16> = []
+    let rows: [u16; 16] = [0; 16]
+    let kinds: u64 = 0
     for h in 0..16u64 {
-        let row: u16 = 0
-        for i in 0..16u64 { if has(set, (h * 16 + i).to_u8()) { row |= 1u16 << i.to_u16() } }
+        let row = (set[h >> 2] >> ((h & 3) * 16) & 0xFFFF).to_u16()
         if row == 0 { continue }
-        let k = rows.len()
-        for j in 0..rows.len() { if rows[j] == row { k = j } }
-        if k == rows.len() { rows.push(row) }
+        let k: u64 = 0
+        while k < kinds && rows[k] != row { k += 1 }
         // With more than eight kinds of rows, some have to share a bit.
         let bit = 1u8 << (k & 7).to_u8()
         hi[h] |= bit
-        for i in 0..16u64 { if row >> i.to_u16() & 1 == 1 { lo[i] |= bit } }
+        if k < kinds { continue }
+        rows[k] = row
+        kinds += 1
+        while row != 0 {
+            lo[row.trailing_zeros().to_u64()] |= bit
+            row &= row - 1
+        }
     }
-    (lo, hi)
+    (lo, hi, kinds)
 }
 
 /// Whether bytes pass at `at`.
 @inline(always)
-pub fn Sieve.passes(s: Sieve, d: [u8], at: u64) -> bool { s.lets(s.count, d, at) }
+pub fn Sieve.passes(s: Sieve, d: [u8], at: u64) -> bool { s.lets(s.count, false, d, at) }
 
 /// The same. As in what follows, `count` is that of the sieve, for the compiler to know.
 @inline(always)
-priv fn Sieve.lets(s: Sieve, count: u64, d: [u8], at: u64) -> bool {
-    if at + count > d.len() { return false }
-    has(s.sets[0], d[at]) && (count < 2 || has(s.sets[1], d[at + 1])) && (count < 3 || has(s.sets[2], d[at + 2]))
+priv fn Sieve.lets(s: Sieve, count: u64, tight: bool, d: [u8], at: u64) -> bool {
+    if at + (if tight { count - 1 } else { s.reach }) >= d.len() { return false }
+    has(s.sets[0], d[at + s.at(0, tight)]) && (count < 2 || has(s.sets[1], d[at + s.at(1, tight)])) && (count < 3 || has(s.sets[2], d[at + s.at(2, tight)]))
 }
 
 /// What a set has to say about bytes: 0 if they aren't in it.
@@ -248,10 +386,10 @@ priv fn sift(lo: simd<u8, 32>, hi: simd<u8, 32>, v: simd<u8, 32>) -> simd<u8, 32
 /// Other code keeps this and not a `simd<bool, 32>` where it branches. An ARM has no registers for
 /// those, so they would go through 32 ordinary ones.
 @inline(always) @overflow(wrap)
-priv fn Sieve.block(s: Sieve, count: u64, d: [u8], at: u64) -> simd<u8, 32> {
-    let v = sift(s.lo[0], s.hi[0], std.simd.u8x32.load_slice(d, at))
-    if count > 1 { v = std.simd.u8x32.min(v, sift(s.lo[1], s.hi[1], std.simd.u8x32.load_slice(d, at + 1))) }
-    if count > 2 { v = std.simd.u8x32.min(v, sift(s.lo[2], s.hi[2], std.simd.u8x32.load_slice(d, at + 2))) }
+priv fn Sieve.block(s: Sieve, count: u64, tight: bool, d: [u8], at: u64) -> simd<u8, 32> {
+    let v = sift(s.lo[0], s.hi[0], std.simd.u8x32.load_slice(d, at + s.at(0, tight)))
+    if count > 1 { v = std.simd.u8x32.min(v, sift(s.lo[1], s.hi[1], std.simd.u8x32.load_slice(d, at + s.at(1, tight)))) }
+    if count > 2 { v = std.simd.u8x32.min(v, sift(s.lo[2], s.hi[2], std.simd.u8x32.load_slice(d, at + s.at(2, tight)))) }
     v
 }
 
@@ -261,27 +399,28 @@ priv fn bits_of(v: simd<u8, 32>) -> u32 { ~(v == std.simd.u8x32.splat(0)).bitmas
 
 /// Which bytes of `d[at..at + STRIDE]` pass, if there is just one set.
 @inline(always)
-pub fn Sieve.block_of_one(s: Sieve, d: [u8], at: u64) -> u32 { bits_of(s.block(1, d, at)) }
+pub fn Sieve.block_of_one(s: Sieve, d: [u8], at: u64) -> u32 { bits_of(s.block(1, true, d, at)) }
 
 /// The next place in `d[from..to]` where bytes pass, or `to`.
 pub fn Sieve.next(s: Sieve, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64 requires from <= to && to <= d.len() {
     match s.count {
-        1 => s.search(1, d, from, to, mut c)
-        2 => s.search(2, d, from, to, mut c)
-        _ => s.search(3, d, from, to, mut c)
+        1 => if s.tight { s.search(1, true, d, from, to, mut c) } else { s.search(1, false, d, from, to, mut c) }
+        2 => if s.tight { s.search(2, true, d, from, to, mut c) } else { s.search(2, false, d, from, to, mut c) }
+        _ => if s.tight { s.search(3, true, d, from, to, mut c) } else { s.search(3, false, d, from, to, mut c) }
     }
 }
 
 @inline(always) @overflow(wrap)
-priv fn Sieve.search(s: Sieve, count: u64, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64 {
+priv fn Sieve.search(s: Sieve, count: u64, tight: bool, d: [u8], from: u64, to: u64, mut c: Cursor) -> u64 {
     let base = c.base
     let mask: u32 = 0
+    let reach = if tight { 2 } else { s.reach }
     if from - base < STRIDE { mask = c.mask & (std.u32.MAX << (from - base).to_u32()) } else { base = from - STRIDE }
     loop {
         while mask != 0 {
             let p = base + mask.trailing_zeros().to_u64()
             if p >= to { return to }
-            if s.lets(count, d, p) {
+            if s.lets(count, tight, d, p) {
                 c.base = base
                 c.mask = mask
                 return p
@@ -290,14 +429,18 @@ priv fn Sieve.search(s: Sieve, count: u64, d: [u8], from: u64, to: u64, mut c: C
         }
         base += STRIDE
         // Where there was something, there is often more.
-        if base < to && base + STRIDE + 2 <= d.len() {
-            mask = bits_of(s.block(count, d, base))
+        if base < to && base + STRIDE + reach <= d.len() {
+            mask = bits_of(s.block(count, tight, d, base))
             if mask != 0 { continue }
             base += STRIDE
         }
-        while base < to && base + 2 * STRIDE + 2 <= d.len() {
-            let x = s.block(count, d, base)
-            let y = s.block(count, d, base + STRIDE)
+        while base < to && base + 2 * STRIDE + reach <= d.len() {
+            if !tight {
+                base += s.pass(d, base, to)
+                if base >= to || base + 2 * STRIDE + reach > d.len() { break }
+            }
+            let x = s.block(count, tight, d, base)
+            let y = s.block(count, tight, d, base + STRIDE)
             if !((x | y) == std.simd.u8x32.splat(0)).all() {
                 mask = bits_of(x)
                 if mask == 0 {
@@ -309,13 +452,13 @@ priv fn Sieve.search(s: Sieve, count: u64, d: [u8], from: u64, to: u64, mut c: C
             base += 2 * STRIDE
         }
         if mask != 0 { continue }
-        if base < to && base + STRIDE + 2 <= d.len() {
+        if base < to && base + STRIDE + reach <= d.len() {
             // One block is left, and the next round starts with one.
             base -= STRIDE
             continue
         }
         while base < to {
-            if s.lets(count, d, base) {
+            if s.lets(count, tight, d, base) {
                 c.base = FAR
                 return base
             }
@@ -323,6 +466,44 @@ priv fn Sieve.search(s: Sieve, count: u64, d: [u8], from: u64, to: u64, mut c: C
         }
         return to
     }
+}
+
+/// How far from `base` the first two blocks are of which one has something, or those that go
+/// beyond `to` or don't fit in anymore.
+@inline(never)
+priv fn Sieve.pass(s: Sieve, d: [u8], base: u64, to: u64) -> u64 {
+    match s.count {
+        1 => s.pass_some(1, d, base, to)
+        2 => s.pass_some(2, d, base, to)
+        _ => s.pass_some(3, d, base, to)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn Sieve.pass_some(s: Sieve, count: u64, d: [u8], base: u64, to: u64) -> u64 {
+    // One slice for each set, so that one look at the length does for all of them.
+    let n = std.num.min(d.len() - s.reach, to + 2 * STRIDE) - base
+    let a = d[base + s.off[0]..base + s.off[0] + n]
+    let b = if count > 1 { d[base + s.off[1]..base + s.off[1] + n] } else { a }
+    let c = if count > 2 { d[base + s.off[2]..base + s.off[2] + n] } else { a }
+    if n < 2 * STRIDE { return 0 }
+    let end = n - 2 * STRIDE
+    let j: u64 = 0
+    while j <= end {
+        let x = sift(s.lo[0], s.hi[0], std.simd.u8x32.load(a, j))
+        let y = sift(s.lo[0], s.hi[0], std.simd.u8x32.load(a, j + STRIDE))
+        if count > 1 {
+            x = std.simd.u8x32.min(x, sift(s.lo[1], s.hi[1], std.simd.u8x32.load(b, j)))
+            y = std.simd.u8x32.min(y, sift(s.lo[1], s.hi[1], std.simd.u8x32.load(b, j + STRIDE)))
+        }
+        if count > 2 {
+            x = std.simd.u8x32.min(x, sift(s.lo[2], s.hi[2], std.simd.u8x32.load(c, j)))
+            y = std.simd.u8x32.min(y, sift(s.lo[2], s.hi[2], std.simd.u8x32.load(c, j + STRIDE)))
+        }
+        if !((x | y) == std.simd.u8x32.splat(0)).all() { break }
+        j += 2 * STRIDE
+    }
+    j
 }
 
 /// Finds the next run of bytes of the only set, and where it ends.

@@ -18,31 +18,39 @@ pub fn Table.new(bytes: [u8; 256]) -> Table {
     let zero = std.simd.u8x32.splat(0)
     let t = Table { bytes, count: 0, rows: [0; 16], into: [zero; 16], lone: .None }
     let changed: u64 = 0
-    for i in 0..256u64 {
-        if bytes[i].to_u64() == i { continue }
-        changed += 1
-        t.lone = if changed == 1 { .Some((i.to_u8(), bytes[i])) } else { .None }
-    }
     for h in 0..16u64 {
         let row: [u8; 16] = [0; 16]
-        let changes = false
+        let before = changed
         for i in 0..16u64 {
-            row[i] = bytes[16 * h + i]
-            if row[i].to_u64() != 16 * h + i { changes = true }
+            let b = (16 * h + i).to_u8()
+            row[i] = bytes[b.to_u64()]
+            if row[i] == b { continue }
+            changed += 1
+            t.lone = if changed == 1 { .Some((b, row[i])) } else { .None }
         }
-        if !changes { continue }
-        t.rows[t.count] = h.to_u8()
-        t.into[t.count] = std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(row))
-        t.count += 1
+        if changed > before { t.add(h, row) }
     }
     t
 }
 
-/// One that changes nothing.
-pub fn Table.none() -> Table {
+priv fn Table.add(mut t: Table, h: u64, row: [u8; 16]) {
+    t.rows[t.count] = h.to_u8()
+    t.into[t.count] = std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(row))
+    t.count += 1
+}
+
+priv fn same() -> [u8; 256] {
     let bytes: [u8; 256] = [0; 256]
     for i in 0..256u64 { bytes[i] = i.to_u8() }
-    Table.new(bytes)
+    bytes
+}
+
+const SAME: [u8; 256] = same()
+
+/// One that changes nothing.
+pub fn Table.none() -> Table {
+    let zero = std.simd.u8x32.splat(0)
+    Table { bytes: SAME, count: 0, rows: [0; 16], into: [zero; 16], lone: .None }
 }
 
 /// What comes of doing `t` first and then `u`.
@@ -69,9 +77,14 @@ priv fn Table.of_some(t: Table, count: u64, v: simd<u8, 32>) -> simd<u8, 32> {
 
 /// Changes nothing but `from`, into `to`.
 pub fn Table.swap(from: u8, to: u8) -> Table {
-    let bytes = Table.none().bytes
-    bytes[from.to_u64()] = to
-    Table.new(bytes)
+    let t = Table.none()
+    if from == to { return t }
+    t.bytes[from.to_u64()] = to
+    let row: [u8; 16] = [0; 16]
+    for i in 0..16u64 { row[i] = t.bytes[(from & 0xF0).to_u64() + i] }
+    t.add((from >> 4).to_u64(), row)
+    t.lone = .Some((from, to))
+    t
 }
 
 /// Tells some bytes from others.
@@ -254,4 +267,70 @@ pub fn Ends.pass(mut e: Ends, d: [u8], to: u64, n: u64, delim: u8) -> u64 requir
             for i in e.base..to { if d[i] == delim { e.mask |= 1u32 << (i - e.base).to_u32() } }
         }
     }
+}
+
+/// Where something goes in a line: at its start, before its end, or after that.
+@derive(Copy, Eq)
+pub enum Place { Start, End, After }
+
+/// Adds the lines `d[from..to]` with the first `n` bytes of `text` put in each of them. Says up to
+/// where it got: if that's not `to`, then the text or the buffer is too short for this, or it's a
+/// file that someone changes.
+@overflow(wrap)
+pub fn weave(d: [u8], from: u64, to: u64, place: Place, text: [u8], n: u64, delim: u8, mut out: bsed.page.Page) -> u64 requires from <= to && to <= d.len() {
+    if n > STRIDE || text.len() < STRIDE || d.len() < STRIDE { return from }
+    let words = std.simd.u8x32.load_slice(text, 0)
+    let end = std.simd.u8x32.splat(delim)
+    let limit = to - from + std.bytes.count_byte(d[from..to], delim) * n
+    out.reserve(limit + 3 * STRIDE)
+    let base = out.len
+    let o = out.d.slice_mut(base, base + limit + 3 * STRIDE)
+    let last = d.len() - STRIDE
+    if o.len() < 3 * STRIDE { return from }
+    let most = o.len() - 3 * STRIDE
+    let i = from
+    let w: u64 = 0
+    // How far whole lines have been done, and how much that made.
+    let done = from
+    let made: u64 = 0
+    if place == .Start {
+        std.simd.u8x32.store_slice(words, mut o, 0)
+        w = n
+    }
+    while i <= last && w <= most {
+        let v = std.simd.u8x32.load(d, i)
+        std.simd.u8x32.store(v, mut o, w)
+        let mask = (v == end).bitmask()
+        if mask == 0 {
+            i += STRIDE
+            w += STRIDE
+            continue
+        }
+        let k = mask.trailing_zeros().to_u64() + 1
+        i += k
+        w += k
+        if i > to { break }
+        done = i
+        match place {
+            .Start => {
+                made = w
+                std.simd.u8x32.store_slice(words, mut o, w)
+                w += n
+            }
+            .End => {
+                std.simd.u8x32.store_slice(words, mut o, w - 1)
+                w += n
+                o[w - 1] = delim
+                made = w
+            }
+            .After => {
+                std.simd.u8x32.store_slice(words, mut o, w)
+                w += n
+                made = w
+            }
+        }
+        if i == to { break }
+    }
+    out.len = base + made
+    done
 }

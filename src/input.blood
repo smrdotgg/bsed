@@ -6,7 +6,7 @@ pub const PAD: u64 = 64
 /// The most to read at once.
 const CHUNK: u64 = 1 << 18
 /// The most to read at first. Often that's enough.
-const TASTE: u64 = 1 << 14
+const TASTE: u64 = (1 << 13) - PAD - 1
 
 pub struct Input {
     files: Vec<std.bytes.Bytes>

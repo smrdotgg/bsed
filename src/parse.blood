@@ -53,6 +53,32 @@ const LETTERS: str = "=dDgGhHnNpPxzF"
 /// Commands that POSIX doesn't have.
 const EXTRAS: str = "FzevQTRW"
 
+/// Whether a script says the same in every locale, going by what is in its text: ASCII, and nothing
+/// that could stand for one character or another, or match between two of them.
+pub fn is_plain(pieces: Vec<Piece>) -> bool {
+    for p in pieces {
+        let d = p.text.view_of()
+        let i: u64 = 0
+        while i < d.len() {
+            let plain = match d[i] {
+                '.' | '*' | '[' | ']' | '(' | ')' | '|' | '+' | '?' => false
+                '{' => !p.o.extended
+                '\\' => {
+                    i += 1
+                    i < d.len() && match d[i] { '/' | '.' | '*' | '[' | ']' | '^' | '$' | '\\' | '&' | 'n' | 't' | '\n' => true, _ => false }
+                }
+                _ => d[i] < 0x80
+            }
+            if !plain { return false }
+            i += 1
+        }
+    }
+    true
+}
+
+/// Whether a script that `is_plain` needs to know the locale nevertheless.
+pub fn minds_locale(s: bsed.script.Script) -> bool { s.sources.any { x => x.fold } || s.commands.any { c => c.name == 'l' } }
+
 /// Reads a whole script. What is wrong with the options after it, if anything, comes second to
 /// what is wrong with the pieces. What isn't wrong but worth a warning goes into `odd`: the bytes
 /// after backslashes that only GNU `sed` knows, in `s` commands where that is to be avoided.

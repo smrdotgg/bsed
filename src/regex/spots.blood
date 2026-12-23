@@ -29,7 +29,7 @@ pub fn Spot.none() -> Spot { Spot { set: Sieve.none(), word: Sieve.none(), left:
 
 /// `set` are the bytes, and `word` those that words are made of.
 pub fn Spot.new(set: [u64; 4], word: [u64; 4], left: Near, right: Near, delim: u8, many: bool) -> Spot {
-    let s = Spot { set: Sieve.new([set]), word: Sieve.new([word]), left, right, delim, many }
+    let s = Spot { set: Sieve.new([set], 1), word: Sieve.new([word], 1), left, right, delim, many }
     // Three sets are too much for one look at them.
     if s.set.is_exact && s.word.is_exact { s } else { Spot.none() }
 }

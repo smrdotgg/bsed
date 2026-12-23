@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs random scripts on files that are large enough for several threads, and compares with GNU sed.
+"""Runs random scripts on files that are large enough for several threads and for loops that do many bytes at once, and compares with GNU sed.
 
     tests/cores.py BSED [--gnu PATH] [--seconds N] [--seed N] [--most N]
 
@@ -85,6 +85,18 @@ def counted(r, names):
     return '\n'.join(r.choice([f'{r.randint(0, 5)}~{r.randint(1, 5)}', f'{r.randint(0, 999)}~{r.randint(1, 99)}', '', '/a/']) + verb() for _ in range(r.randint(1, 3))), r.choice(names)
 
 
+def texts(r, names):
+    """One text for another, something put in every line, and patterns that are known by a byte in their middle."""
+    new = lambda: ''.join(r.choice('xyz <>12') for _ in range(r.choice([0, 1, 2, 3, 7, 31, 32, 33, 60])))
+    old = lambda: r.choice(WORDS + ['e', 'th', ' the ', 'er b', '404', 'GET /', 'curl/8"', '1', '00', 'e t', '\\/', '-', ' +0000] "', 'nothing of the kind here'])
+    far = lambda: r.choice(['[0-9]\\{2\\}:[0-9]\\{2\\}', '[0-9]*\\.[0-9]*\\.', '[a-z]\\{3\\} t', '..w', '[^ ]of', '[a-z][a-z]*/[a-z]', '\\(..\\)-', '[A-Z]\\{3,4\\} /', '.\\{5\\}h'])
+    def one():
+        verb = r.choice([f's/{old()}/{new()}/{r.choice(["", "g", "2", "p"])}', f's/{old()}/{new()}/{r.choice(["", "g"])}', f's/{r.choice("^$")}/{new()}/', f's/{far()}/{r.choice(["", "<&>", new()])}/{r.choice(["", "g"])}',
+                         'G', f'a\\\n{new()}', f'i\\\n{new()}', f'{{/{far()}/d\n}}', f's/$/\\n{new()}/'])
+        return r.choice(['', '', '', '/a/', '/1/', '$!', '/^$/!', '1,/zzz/']) + verb
+    return '\n'.join(one() for _ in range(r.choice([1, 1, 2, 3]))), r.choice(names)
+
+
 def steps(r, names):
     """Commands that take lines as they go."""
     if r.random() < .3:
@@ -119,7 +131,7 @@ def main():
         names = make(r, where)
         known = list(KNOWN)
         while time.monotonic() < end or known:
-            script, name = known.pop() if known else r.choice([ranges, ranges, steps, steps, counted])(r, names)
+            script, name = known.pop() if known else r.choice([ranges, ranges, steps, steps, counted, texts, texts])(r, names)
             args = r.choice([[], [], ['-n'], ['-s'], ['-z']] if count >= len(KNOWN) else [[]]) + [script] + [name] * (r.choice([1, 1, 2]) if count >= len(KNOWN) else 2 if script[:2] == '$!' else 1)
             seen = []
             # bsed looks right at files that nobody has touched for a while, and reads others.

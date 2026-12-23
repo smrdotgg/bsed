@@ -11,7 +11,7 @@ pub struct Facts {
     /// Matches start only where lines do, or end only where they do.
     pub at_start: bool
     pub at_end: bool
-    /// Bytes that a match which isn't empty can have first, second and third, as far as that is
+    /// Bytes that a match which isn't empty can have first, second and so on, as far as that is
     /// known, and last.
     pub first: Vec<[u64; 4]>
     pub last: Option<[u64; 4]>
@@ -196,6 +196,11 @@ priv fn near_of(c: u32, after: bool) -> Option<bsed.hunt.Near> {
     }
 }
 
+/// Whether a pattern is nothing but `^`, or nothing but `$`.
+pub fn is_bare_start(p: bsed.syntax.Pattern) -> bool { p.nodes[p.root.to_u64()].kind == .Assert && is_start(p.nodes[p.root.to_u64()].a) }
+
+pub fn is_bare_end(p: bsed.syntax.Pattern) -> bool { p.nodes[p.root.to_u64()].kind == .Assert && is_end(p.nodes[p.root.to_u64()].a) }
+
 /// Whether the first group is the whole match: there's nothing else but conditions.
 pub fn is_grouped(p: bsed.syntax.Pattern) -> bool {
     let n = p.nodes[p.root.to_u64()]
@@ -376,10 +381,13 @@ priv fn bytes_of(n: bsed.nfa.Nfa, s: bsed.nfa.State, mut out: [u64; 4]) -> bool 
     set.wide
 }
 
+/// How far into a match `firsts` looks.
+const FAR: u64 = 12
+
 priv fn firsts(n: bsed.nfa.Nfa) -> Vec<[u64; 4]> {
     let out: Vec<[u64; 4]> = []
     let at: Vec<u32> = [n.start]
-    for i in 0..3 {
+    for i in 0..FAR {
         let seen: Vec<bool> = Vec.filled(n.states.len(), false)
         let next: Vec<u32> = []
         let set: [u64; 4] = [0; 4]

@@ -27,7 +27,6 @@ pub fn main() -> u8 {
 
 /// Does what the command line says and returns the exit code.
 priv fn run(program: std.bytes.Bytes) -> u8 needs { std.os.Libc, std.tasks.Tasks, std.sys.Env, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
-    let l = bsed.locale.Locale.from_env()
     let line = bsed.cli.read(arguments())
     match line.task {
         .Help => return show(bsed.help.text(std.text.from_utf8_lossy(program.view_of())))?
@@ -35,7 +34,15 @@ priv fn run(program: std.bytes.Bytes) -> u8 needs { std.os.Libc, std.tasks.Tasks
         .Edit => {}
     }
     let odd: Vec<u8> = []
+    // Finding out about the locale takes about as long as everything else for a small input.
+    let plain = bsed.parse.is_plain(line.pieces)
+    let l = if plain { bsed.locale.Locale.new(.Ascii) } else { bsed.locale.Locale.from_env() }
     let read = try { bsed.parse.read(line.pieces, std.mem.replace(mut line.wrong, .None), l, mut odd)? }
+    if plain && read is .Ok(s) && bsed.parse.minds_locale(s) {
+        l = bsed.locale.Locale.from_env()
+        odd = []
+        read = try { bsed.parse.read(line.pieces, .None, l, mut odd)? }
+    }
     for c in odd {
         let one: [u8; 1] = [c]
         bsed.fault.Fault.about("warning: using \"\\", one, "\" in the 's' command is not portable", 0).print(program.view_of())
@@ -43,7 +50,10 @@ priv fn run(program: std.bytes.Bytes) -> u8 needs { std.os.Libc, std.tasks.Tasks
     let script = read?
     if line.o.in_place.is_some() && line.files.is_empty() { return fail bsed.fault.Fault.new("no input files", bsed.fault.PANIC) }
     let m = bsed.machine.Machine.new(move line.o, move script, line.files, l, program)
-    m.run()?
+    let code = m.run()?
+    // Everything is written, and the system is quicker to clean up.
+    bsed.posix.Calls.leave(code.to_i32())
+    code
 }
 
 priv fn show(text: str) -> u8 needs { std.os.Libc, bsed.locale.C } fails { bsed.fault.Fault } {
