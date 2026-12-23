@@ -131,7 +131,7 @@ How long other programs take, as a multiple of bsed's time, on 4 x64 cores. ✗ 
 | [Unix V7 sed](https://github.com/dspinellis/sed-research-v7) | 48.1× | 125.0× | ✗ | ✗ | 26.6× | ✗ | 7.3× | 1.6× | ✗ | 1.1× |
 <!-- end of rivals -->
 
-Of the 168 times above, bsed's is the best of all of these in 163. The other five are within 6%: writing into a file on x64 (even) and the Mac (2%), where Blood's own example is as fast, and on arm64 and the Mac tasks that are over as soon as they start, where Unix V7 sed is 2 to 6% faster.
+Of the 168 times above, bsed's is the best of all of these in 163. The other five are within 6%: writing into a file on x64 (even) and the Mac (2%), where Blood's own example is as fast, and on arm64 and the Mac tasks that are over as soon as they start, where Unix V7 sed is 2 to 6% faster. How close those are changes from one machine to the next. In [15 to 75 more runs of each](https://github.com/smrdotgg/bsed/actions/runs/51449330591) on four Macs and four x64 machines, bsed wrote into a file faster than Blood's own example on seven of the eight, and Unix V7 sed did the 200 runs on the Macs in 1 to 21% less time. Those have the example of Blood 0.0.20 and of its development version as well, which are about as fast as the one above.
 
 To run them yourself, on your machine or on GitHub's:
 
