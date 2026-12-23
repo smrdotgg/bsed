@@ -16,7 +16,7 @@ This puts one file, `bsed`, in `~/.local/bin`. Run it again to update. Set `BSED
 curl -fsSL https://raw.githubusercontent.com/smrdotgg/bsed/main/install.sh | sudo BSED_DIR=/usr/local/bin sh
 ```
 
-The archives and their checksums are on the [releases page](https://github.com/smrdotgg/bsed/releases). The Linux builds need no libraries, so they run on any distribution, Alpine included. There is no build for Intel Macs or Windows.
+The archives and their checksums are on the [releases page](https://github.com/smrdotgg/bsed/releases). The Linux builds need no libraries, so they run on any distribution, Alpine included. Where there is no `curl`, `wget -qO-` does instead of `curl -fsSL`. There is no build for Intel Macs or Windows.
 
 Use it as you would `sed`:
 
