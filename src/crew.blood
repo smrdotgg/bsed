@@ -10,6 +10,8 @@ namespace bsed.crew
 
 /// How much a thread takes at once.
 const BLOCK: u64 = 1 << 17
+/// The same for large files. On a Mac, threads that read and write files often have to wait for each other.
+const LARGEST: u64 = if std.os.linux() { BLOCK } else { 1 << 19 }
 /// What it first reads beyond that to find the end of its last line.
 const MORE: u64 = 1 << 12
 /// Less isn't worth it.
@@ -17,8 +19,8 @@ pub const LEAST: u64 = 3 * BLOCK
 const MOST_WORKERS: u64 = 16
 const EFAULT: i32 = 14
 
-/// The part of an open file to work on. It has whole lines only.
-pub struct Part { pub raw: i32, pub from: u64, pub to: u64 }
+/// The part of an open file to work on, and how much of it a thread takes at once. It has whole lines only.
+pub struct Part { pub raw: i32, pub from: u64, pub to: u64, pub block: u64 }
 
 /// What went wrong, and whether that was with reading.
 pub struct Trouble { pub reading: bool, pub errno: std.os.Errno }
@@ -70,6 +72,9 @@ priv struct Worker {
 /// How many threads can work on `n` bytes.
 pub fn size_for(n: u64) -> u64 needs { std.os.Libc } { std.num.min(std.num.min(std.os.cpu_count(), MOST_WORKERS), n / BLOCK) }
 
+/// How much each of `workers` threads should take at once from `n` bytes.
+pub fn block_for(n: u64, workers: u64) -> u64 { std.num.clamp(n / workers / 16 / BLOCK * BLOCK, BLOCK, LARGEST) }
+
 /// Has `workers` threads run the stages on a part of a file and writes the result to `out`. The lines are counted if
 /// `counts` says so. If the number of the first one is needed, that's `line`, or else 0. This stops
 /// early if the file has got shorter, or before the last lines if they are less than a `group`.
@@ -79,19 +84,19 @@ pub fn run(whole: Part, stages: Vec<bsed.flow.Stage>, regexes: Vec<bsed.regex.Re
     let lines: Vec<u64> = []
     if line > 0 {
         let next = line
-        lines = bsed.relay.count_lines(p.raw, p.from, p.to, BLOCK, workers, tools.delim, view.text()[..if view.is_whole() { p.to } else { 0 }]).map { n =>
+        lines = bsed.relay.count_lines(p.raw, p.from, p.to, p.block, workers, tools.delim, view.text()[..if view.is_whole() { p.to } else { 0 }]).map { n =>
             next += n
             next - n
         }
         p.to = without(p, view, (next - line) % group, tools.delim)
     }
-    let lane = bsed.lane.Lane.new((p.to - p.from + BLOCK - 1) / BLOCK, workers)
+    let lane = bsed.lane.Lane.new((p.to - p.from + p.block - 1) / p.block, workers)
     let common = Common { ready: Vec.from_fn(lane.slots) { _ => .None }, free: [], trouble: .None, reached: Reached { at: p.from, lines: 0 }, ranges: ranges.clone(), guess: ranges.clone(), guessed: 0 }
     let q = Crew { view: move view, lane: move lane, common: std.sync.Mutex.new(move common), out, counts, lines }
     let _ = std.tasks.run_workers(workers) { _ =>
         let w = Worker {
             stages: stages.clone(), regexes: regexes.clone(), ranges: [], tools: tools.clone(),
-            front: bsed.page.Page.sized(BLOCK + BLOCK / 4), back: bsed.page.Page.new(),
+            front: bsed.page.Page.sized(p.block + p.block / 4), back: bsed.page.Page.new(),
         }
         q.work(p, mut w)
     }
@@ -135,7 +140,7 @@ priv fn Crew.work(q: Crew, p: Part, mut w: Worker) needs { std.os.Libc, bsed.loc
 /// Runs the stages on block `i`.
 priv fn Crew.make(q: Crew, p: Part, i: u64, move before: Vec<bsed.script.Range>, mut w: Worker) -> Done needs { std.os.Libc, bsed.locale.C, bsed.posix.Calls } {
     let mapped = q.view.is_whole()
-    let d = Done { text: if mapped { bsed.page.Page.new() } else { q.spare() }, mapped, from: 0, to: 0, end: 0, cut: false, lines: 0, page: q.spare(), changed: false, before: move before, after: [] }
+    let d = Done { text: if mapped { bsed.page.Page.new() } else { q.spare(p.block) }, mapped, from: 0, to: 0, end: 0, cut: false, lines: 0, page: q.spare(p.block), changed: false, before: move before, after: [] }
     loop {
         if d.mapped { find_block(q.view.text(), p, i, w.tools.delim, mut d) } else if try { read_block(p, i, w.tools.delim, mut d)? } is .Err(e) { q.give_up(Trouble { reading: true, errno: e }) }
         w.ranges = d.before.clone()
@@ -156,8 +161,8 @@ priv fn Crew.text_of(q: Crew, d: Done) -> [u8] from { q, d } { if d.mapped { q.v
 
 /// Finds block `i` in the file: the lines that start in its share of the part.
 priv fn find_block(d: [u8], p: Part, i: u64, delim: u8, mut b: Done) {
-    let from = p.from + i * BLOCK
-    let end = std.num.min(from + BLOCK, p.to)
+    let from = p.from + i * p.block
+    let end = std.num.min(from + p.block, p.to)
     // A line starts right there if the one before ends there.
     b.from = if i > 0 { std.num.min(std.bytes.find_byte(d, from - 1, end, delim) + 1, end) } else { from }
     b.to = if b.from == end { end } else { std.num.min(std.bytes.find_byte(d, end - 1, p.to, delim) + 1, p.to) }
@@ -168,8 +173,8 @@ priv fn find_block(d: [u8], p: Part, i: u64, delim: u8, mut b: Done) {
 /// the first block. The others leave that to the block before, as they can't see where it starts.
 priv fn read_block(p: Part, i: u64, delim: u8, mut b: Done) needs { std.os.Libc } fails { std.os.Errno } {
     // One byte more in front tells whether a line starts right there.
-    let start = p.from + i * BLOCK - (if i > 0 { 1 } else { 0 })
-    let end = std.num.min(p.from + (i + 1) * BLOCK, p.to)
+    let start = p.from + i * p.block - (if i > 0 { 1 } else { 0 })
+    let end = std.num.min(p.from + (i + 1) * p.block, p.to)
     let own = end - start
     b.to = 0
     b.text.len = 0
@@ -208,7 +213,7 @@ priv fn extend(p: Part, start: u64, upto: u64, mut b: bsed.page.Page) needs { st
     }
 }
 
-priv fn Crew.spare(q: Crew) -> bsed.page.Page { q.common.with { mut x => x.free.pop() ?? bsed.page.Page.sized(BLOCK + BLOCK / 4) } }
+priv fn Crew.spare(q: Crew, block: u64) -> bsed.page.Page { q.common.with { mut x => x.free.pop() ?? bsed.page.Page.sized(block + block / 4) } }
 
 /// Stops everyone.
 @cold
