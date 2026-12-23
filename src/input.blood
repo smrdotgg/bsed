@@ -321,6 +321,8 @@ pub fn Input.skip_rest(mut r: Input, mind_last: bool) needs { std.os.Libc } {
 /// Goes on at offset `at` of the open file, after `count` lines that were dealt with.
 pub fn Input.skip_to(mut r: Input, at: u64, count: u64) needs { std.os.Libc } {
     bsed.posix.go_to(r.raw, at)
+    // Something else comes at `r.at` now.
+    r.moves += 1
     r.near = FAR
     r.end = r.at
     r.line += count

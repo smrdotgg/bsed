@@ -25,6 +25,9 @@ STEPS = ['N', 'N', 'n', 'p', 's/\\n/ /', 's/\\\\\\n//', 's/a/A/g', 's/[0-9]*/<&>
          'a\\\nafter', 'i\\\nbefore', 'c\\\ninstead', 'z', 's/^/> /', 'n;n', 's/e/&&/2', 's/\\n.*//', 'ta', 'Tb', '{N;N\n}', '{s/ /_/;n\n}', '$!{N;/1/d\n}',
          ':@;/\\\\$/{N;s/\\\\\\n//;b@\n}', ':@;/^.\\{1,40\\}$/{$!N;s/\\n/ /;t@\n}', ':@;s/\\(.\\)\\([ .]\\)\\(.*\\)$/\\3\\1/;t@']
 
+# These have gone wrong before.
+KNOWN = [('/^$/,${/a/d\n}', 'prose'), ('1,${/a/d;s/1/one/g\n}', 'prose')]
+
 
 def make(r, where):
     """Writes the inputs, a few MB in all."""
@@ -39,7 +42,7 @@ def make(r, where):
 
     files = {
         'log': ''.join(log(i * 7) for i in range(16000)),
-        'prose': prose() * 140,
+        'prose': 'first\n\n' + prose() * 140 + 'that was all\n',
         'numbers': ''.join(f'{r.randint(0, 10 ** r.randint(1, 9))}\n' for _ in range(180000)),
         'joined': ''.join(joined(.4) for _ in range(60)),
         'chains': ''.join(joined(.97) for _ in range(40)),
@@ -94,9 +97,10 @@ def main():
     end = time.monotonic() + o.seconds
     with tempfile.TemporaryDirectory(prefix='bsed-cores-') as where:
         names = make(r, where)
-        while time.monotonic() < end:
-            script, name = ranges(r) if r.random() < .5 else steps(r, names)
-            args = r.choice([[], [], ['-n'], ['-s'], ['-z']]) + [script] + [name] * r.choice([1, 1, 2])
+        known = list(KNOWN)
+        while time.monotonic() < end or known:
+            script, name = known.pop() if known else ranges(r) if r.random() < .5 else steps(r, names)
+            args = r.choice([[], [], ['-n'], ['-s'], ['-z']] if count >= len(KNOWN) else [[]]) + [script] + [name] * r.choice([1, 1, 2])
             seen = []
             # bsed looks right at files that nobody has touched for a while, and reads others.
             when = r.choice([1e9, time.time()])
