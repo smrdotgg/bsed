@@ -42,7 +42,7 @@ def make(r, where):
 
     files = {
         'log': ''.join(log(i * 7) for i in range(16000)),
-        'prose': 'first\n\n' + prose() * 140 + 'that was all\n',
+        'prose': 'first\n\nnothing of the kind here\n' + prose() * 140 + 'that was all\n',
         'numbers': ''.join(f'{r.randint(0, 10 ** r.randint(1, 9))}\n' for _ in range(180000)),
         'joined': ''.join(joined(.4) for _ in range(60)),
         'chains': ''.join(joined(.97) for _ in range(40)),
