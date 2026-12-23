@@ -46,69 +46,69 @@ How many times faster than GNU sed, on three machines:
 <!-- results: bench/report.py -->
 | | Script | Locale | linux-x64 | linux-arm64 | macos-arm64 |
 |---|---|---|---:|---:|---:|
-| Copy | `` '' `` | C | 14.2× | 11.4× | 22.5× |
-| Copy short lines | `` '' `` | C | 104× | 92.6× | 117× |
-| Word that isn't there | `` s/Chrome/Chromium/ `` | C | 10.7× | 12.5× | 22.1× |
-| Word that isn't there | `` s/Chrome/Chromium/ `` | en_US | 12.5× | 13.5× | 19.6× |
-| Pattern that isn't there | `` -E 's/(PUT\|PATCH) [^ ]+ HTTP/-/' `` | C | 12.3× | 11.5× | 23.6× |
-| Word | `` s/Mozilla/Netscape/ `` | C | 16.0× | 14.2× | 16.8× |
-| Word | `` s/Mozilla/Netscape/ `` | en_US | 12.1× | 14.4× | 19.5× |
-| Letter, everywhere | `` s/e/E/g `` | C | 82.9× | 88.6× | 109× |
-| Common word, everywhere | `` s/the/THE/g `` | en_US | 34.6× | 31.4× | 29.8× |
-| Word in any case | `` s/the/a/Ig `` | C | 55.7× | 56.7× | 56.9× |
-| One of several words | `` -E 's/(water\|light\|house)s?/[&]/g' `` | en_US | 20.9× | 21.6× | 19.4× |
-| Numbers | `` -E 's/[0-9]+/N/g' `` | C | 45.4× | 70.3× | 51.7× |
-| Numbers | `` -E 's/[0-9]+/N/g' `` | en_US | 153× | 208× | 65.8× |
-| Spaces at the end | `` 's/[[:space:]]*$//' `` | C | 174× | 186× | 118× |
-| Carriage returns | `` 's/\r$//' `` | C | 27.1× | 33.4× | 53.1× |
-| Start of the line | `` 's/^/> /' `` | C | 10.6× | 9.4× | 12.3× |
-| Second field | `` -E 's/\t[^\t]*/\t-/2' `` | C | 8.1× | 11.8× | 11.9× |
-| First word | `` 's/[^ ]* //' `` | C | 7.8× | 9.4× | 12.7× |
-| Quoted texts | `` 's/"[^"]*"/""/g' `` | C | 15.5× | 19.7× | 20.1× |
-| Every word, capitalized | `` -E 's/\b[a-z]/\U&/g' `` | en_US | 389× | 459× | 379× |
-| Groups, swapped | `` -E 's/^([^\t]*)\t([^\t]*)\t/\2\t\1\t/' `` | C | 34.9× | 47.4× | 57.6× |
-| Groups, swapped | `` -E 's/^([^\t]*)\t([^\t]*)\t/\2\t\1\t/' `` | en_US | 54.3× | 75.7× | 53.3× |
-| Fields of a log | `` -E 's/^([^ ]+) [^ ]+ [^ ]+ \[([^]]+)\] \"([A-Z]+) ([^ ]+).*… `` | C | 45.7× | 62.8× | 45.5× |
-| Dates, reordered | `` -E 's/([0-9]{4})-([0-9]{2})-([0-9]{2})/\3.\2.\1/g' `` | C | 65.6× | 78.8× | 58.9× |
-| Pairs of words, swapped | `` -E 's/([a-z]+) ([a-z]+)/\2 \1/g' `` | C | 141× | 210× | 182× |
-| Double letters | `` 's/\(.\)\1/<\1>/g' `` | C | 53.7× | 79.8× | 59.2× |
-| Repeated words | `` -E 's/\b([a-z]+) \1\b/\1/g' `` | C | 6.1× | 11.4× | 7.4× |
-| Lines with a word | `` -n '/ 404 /p' `` | C | 11.9× | 12.4× | 13.7× |
-| Lines with a pattern | `` -nE '/\" 5[0-9]{2} /p' `` | en_US | 15.6× | 15.5× | 23.1× |
-| Lines without a word | `` '/ 200 /d' `` | C | 14.8× | 16.9× | 18.1× |
-| Lines by number | `` -n 1000,2000p `` | C | 77.0× | 98.7× | 77.7× |
-| First lines | `` 10q `` | C | 1.4× | 1.3× | 1.0× |
-| Last line | `` -n '$p' `` | C | 87.3× | 85.1× | 60.9× |
-| Every other line | `` -n 'p; n' `` | C | 8.3× | 12.8× | 23.5× |
-| Between two patterns | `` -n /:10:00:/,/:10:05:/p `` | C | 9.3× | 9.6× | 19.3× |
-| Count lines | `` -n '$=' `` | C | 38.7× | 48.2× | 57.6× |
-| Transliterate | `` y/0123456789/9876543210/ `` | C | 7.8× | 11.5× | 18.8× |
-| Redact a log | `` 4 commands `` | C | 14.2× | 16.9× | 10.9× |
-| Clean up a table | `` '/^#/d; s/\t\./\tNA/g; s/\.$/NA/' `` | C | 29.7× | 30.0× | 30.3× |
-| A line after each | `` 'a\; ---' `` | C | 8.3× | 7.9× | 18.9× |
-| Remove repeated lines | `` '$!N; /^\(.*\)\n\1$/!P; D' `` | C | 62.8× | 136× | 161× |
-| Double spacing | `` G `` | C | 8.0× | 9.0× | 16.7× |
-| Lines in reverse order | `` '1!G; h; $!d' `` | C | 3.1× | 2.7× | 1.4× |
-| Everything on one line | `` 4 commands `` | C | 5.0× | 4.6× | 6.8× |
-| Continued lines | `` 6 commands `` | C | 4.5× | 7.2× | 10.7× |
-| Paragraphs with a word | `` 7 commands `` | C | 5.4× | 9.0× | 9.9× |
-| Many commands | `` 299 commands `` | C | 12.6× | 19.0× | 24.2× |
-| Reverse each line | `` 4 commands `` | C | 9.5× | 15.6× | 16.6× |
-| Add one to each number | `` 25 commands `` | C | 5.7× | 9.2× | 10.8× |
-| Accents | `` 's/é/e/g' `` | en_US | 26.1× | 26.0× | 32.2× |
-| Accents, transliterated | `` 'y/àâäéèêëîïôöùûüç/aaaeeeeiioouuuc/' `` | en_US | 187× | 163× | 92.0× |
-| Any letter | `` 's/[[:alpha:]]\{8,\}/<&>/g' `` | en_US | 18.5× | 30.5× | 16.1× |
-| From a pipe | `` cat log \| sed s/Mozilla/Netscape/ `` | C | 4.9× | 7.0× | 3.2× |
-| Into a file | `` s/e/E/g `` | C | 16.4× | 14.0× | 14.9× |
-| In place | `` -i 's/ 404 / 404 /' `` | C | 4.4× | 4.9× | 9.6× |
-| 200 runs on three lines | `` s/a/b/ `` | en_US | 1.9× | 1.9× | 1.2× |
+| Copy | `` '' `` | C | 15.1× | 11.7× | 28.9× |
+| Copy short lines | `` '' `` | C | 116× | 84.8× | 127× |
+| Word that isn't there | `` s/Chrome/Chromium/ `` | C | 13.3× | 12.7× | 22.5× |
+| Word that isn't there | `` s/Chrome/Chromium/ `` | en_US | 12.3× | 12.7× | 25.7× |
+| Pattern that isn't there | `` -E 's/(PUT\|PATCH) [^ ]+ HTTP/-/' `` | C | 11.5× | 11.4× | 14.0× |
+| Word | `` s/Mozilla/Netscape/ `` | C | 14.0× | 15.5× | 15.9× |
+| Word | `` s/Mozilla/Netscape/ `` | en_US | 15.7× | 14.8× | 15.5× |
+| Letter, everywhere | `` s/e/E/g `` | C | 82.4× | 100× | 113× |
+| Common word, everywhere | `` s/the/THE/g `` | en_US | 27.7× | 30.5× | 31.4× |
+| Word in any case | `` s/the/a/Ig `` | C | 54.7× | 54.9× | 37.7× |
+| One of several words | `` -E 's/(water\|light\|house)s?/[&]/g' `` | en_US | 20.2× | 23.5× | 22.6× |
+| Numbers | `` -E 's/[0-9]+/N/g' `` | C | 49.5× | 68.0× | 56.7× |
+| Numbers | `` -E 's/[0-9]+/N/g' `` | en_US | 149× | 209× | 95.6× |
+| Spaces at the end | `` 's/[[:space:]]*$//' `` | C | 172× | 183× | 122× |
+| Carriage returns | `` 's/\r$//' `` | C | 26.2× | 33.8× | 32.3× |
+| Start of the line | `` 's/^/> /' `` | C | 10.3× | 11.1× | 16.3× |
+| Second field | `` -E 's/\t[^\t]*/\t-/2' `` | C | 7.6× | 11.6× | 11.2× |
+| First word | `` 's/[^ ]* //' `` | C | 8.0× | 9.2× | 11.8× |
+| Quoted texts | `` 's/"[^"]*"/""/g' `` | C | 13.4× | 19.6× | 19.0× |
+| Every word, capitalized | `` -E 's/\b[a-z]/\U&/g' `` | en_US | 349× | 431× | 243× |
+| Groups, swapped | `` -E 's/^([^\t]*)\t([^\t]*)\t/\2\t\1\t/' `` | C | 37.0× | 56.8× | 50.4× |
+| Groups, swapped | `` -E 's/^([^\t]*)\t([^\t]*)\t/\2\t\1\t/' `` | en_US | 60.9× | 84.0× | 51.2× |
+| Fields of a log | `` -E 's/^([^ ]+) [^ ]+ [^ ]+ \[([^]]+)\] \"([A-Z]+) ([^ ]+).*… `` | C | 51.2× | 65.8× | 44.8× |
+| Dates, reordered | `` -E 's/([0-9]{4})-([0-9]{2})-([0-9]{2})/\3.\2.\1/g' `` | C | 58.9× | 82.5× | 52.1× |
+| Pairs of words, swapped | `` -E 's/([a-z]+) ([a-z]+)/\2 \1/g' `` | C | 137× | 209× | 151× |
+| Double letters | `` 's/\(.\)\1/<\1>/g' `` | C | 58.2× | 86.6× | 75.1× |
+| Repeated words | `` -E 's/\b([a-z]+) \1\b/\1/g' `` | C | 6.1× | 11.5× | 7.0× |
+| Lines with a word | `` -n '/ 404 /p' `` | C | 12.0× | 12.4× | 14.8× |
+| Lines with a pattern | `` -nE '/\" 5[0-9]{2} /p' `` | en_US | 13.4× | 15.3× | 19.7× |
+| Lines without a word | `` '/ 200 /d' `` | C | 14.1× | 16.5× | 16.6× |
+| Lines by number | `` -n 1000,2000p `` | C | 76.4× | 78.1× | 84.6× |
+| First lines | `` 10q `` | C | 1.5× | 1.6× | 1.1× |
+| Last line | `` -n '$p' `` | C | 83.0× | 83.5× | 74.2× |
+| Every other line | `` -n 'p; n' `` | C | 8.0× | 13.2× | 18.7× |
+| Between two patterns | `` -n /:10:00:/,/:10:05:/p `` | C | 8.5× | 9.6× | 13.2× |
+| Count lines | `` -n '$=' `` | C | 27.9× | 40.3× | 35.7× |
+| Transliterate | `` y/0123456789/9876543210/ `` | C | 12.7× | 12.2× | 14.8× |
+| Redact a log | `` 4 commands `` | C | 13.7× | 17.8× | 11.6× |
+| Clean up a table | `` '/^#/d; s/\t\./\tNA/g; s/\.$/NA/' `` | C | 28.1× | 30.2× | 27.2× |
+| A line after each | `` 'a\; ---' `` | C | 7.5× | 7.7× | 15.8× |
+| Remove repeated lines | `` '$!N; /^\(.*\)\n\1$/!P; D' `` | C | 54.2× | 116× | 116× |
+| Double spacing | `` G `` | C | 9.6× | 9.0× | 11.5× |
+| Lines in reverse order | `` '1!G; h; $!d' `` | C | 3.1× | 2.7× | 1.5× |
+| Everything on one line | `` 4 commands `` | C | 3.9× | 4.8× | 8.4× |
+| Continued lines | `` 6 commands `` | C | 4.5× | 7.0× | 9.8× |
+| Paragraphs with a word | `` 7 commands `` | C | 5.6× | 8.6× | 8.6× |
+| Many commands | `` 299 commands `` | C | 22.1× | 15.8× | 17.4× |
+| Reverse each line | `` 4 commands `` | C | 8.6× | 16.6× | 18.0× |
+| Add one to each number | `` 25 commands `` | C | 4.9× | 9.5× | 10.9× |
+| Accents | `` 's/é/e/g' `` | en_US | 23.8× | 26.1× | 32.9× |
+| Accents, transliterated | `` 'y/àâäéèêëîïôöùûüç/aaaeeeeiioouuuc/' `` | en_US | 194× | 182× | 63.9× |
+| Any letter | `` 's/[[:alpha:]]\{8,\}/<&>/g' `` | en_US | 23.1× | 31.1× | 14.8× |
+| From a pipe | `` cat log \| sed s/Mozilla/Netscape/ `` | C | 8.1× | 7.1× | 5.4× |
+| Into a file | `` s/e/E/g `` | C | 17.2× | 25.9× | 21.6× |
+| In place | `` -i 's/ 404 / 410 /' `` | C | 4.1× | 4.4× | 11.6× |
+| 200 runs on three lines | `` s/a/b/ `` | en_US | 1.9× | 1.6× | 1.1× |
 <!-- end of results -->
 
-Half of the 56 tasks are at least 15 times faster on Linux, and 21 times on the Mac. That is with all cores, while GNU sed uses one. Added up over the cores, bsed still takes less time in every task, half of them at least 5 times less.
+Half of the 56 tasks are at least 14 times faster on Linux, and 19 times on the Mac. That is with all cores, while GNU sed uses one. Added up over the cores, bsed still takes less time in every task, half of them at least 5 times less.
 
 - "First lines" and "200 runs on three lines" mostly time how long a program takes to start.
 - "Into a file" and "In place" write to memory on Linux, as the disks of these machines would hide the rest.
-- The machines are GitHub's, which has several kinds: AMD EPYC and Intel Xeon for x64, Neoverse N2 and V3 for arm64, and 3 cores of an Apple M1. All programs do a task on the same one, but one task can't be compared with another.
+- The machines are GitHub's: two kinds of AMD EPYC for x64, a Neoverse N2 for arm64, and 3 cores of an Apple M1. All programs do a task on the same one.
 - Times on the Mac vary a lot from one run to the next.
 - GNU sed is 4.9 on Linux, as in Ubuntu 24.04, and 4.10 on the Mac.
 
@@ -119,19 +119,19 @@ How long other programs take, as a multiple of bsed's time, on 4 x64 cores. ✗ 
 <!-- rivals: bench/report.py -->
 | | `s/word/other/` | `s/e/E/g` | `s/[0-9]+/N/g` | Swap groups | `-n /word/p` | Redact a log | Join lines | Reverse lines | `-i` | Three lines, 200 runs |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| [Blood's own example](https://github.com/anomalyco/blood/tree/v0.0.19/apps/bsed) | 1.9× | 1.5× | 2.8× | 53.4× | 2.1× | 6.6× | 3.0× | 25.7× | 1.1× | 1.6× |
-| [sedes](https://github.com/jasisz/sedes) | 4.4× | 28.1× | 17.0× | 2.5× | 8.9× | 3.6× | 1.6× | 1.6× | ✗ | 2.0× |
-| [ripgsed](https://github.com/small-gear-lab/ripgsed) | 5.3× | 19.0× | 19.7× | 27.8× | 2.8× | 4.4× | 3.6× | 22.0× | 1.6× | 2.1× |
-| [fast-sed](https://github.com/jagprog5/fast-sed) | 5.6× | 32.4× | 46.5× | 33.8× | 6.0× | 12.0× | 3.6× | 9.2× | 2.8× | 3.0× |
-| [uutils sed 0.3](https://github.com/uutils/sed) | 9.2× | 69.5× | 72.1× | 7.0× | 4.1× | 7.7× | 2.7× | 3.8× | 2.6× | 3.3× |
-| [red 1.0.2](https://github.com/uutils/red) | 79.7× | 132.1× | 563.7× | 168.5× | 51.4× | 509.6× | 141.4× | 108.1× | 13.4× | 2.0× |
-| [sed-rs 3.0.0](https://github.com/quinnjr/sed-rs) | 12.3× | 59.1× | 67.3× | 7.2× | 6.7× | 6.8× | 4.0× | 4.1× | 3.4× | 2.2× |
-| [GNU sed 4.10](https://www.gnu.org/software/sed/) | 17.6× | 83.3× | 44.7× | 39.1× | 12.5× | 14.0× | 5.1× | 10.7× | 4.7× | 1.5× |
-| [Toybox 0.8.15](https://landley.net/toybox/) | 32.0× | 89.5× | 123.5× | 67.0× | 22.9× | 60.3× | 11.0× | ✗ | 15.7× | 1.5× |
-| [Unix V7 sed](https://github.com/dspinellis/sed-research-v7) | 52.6× | 114.9× | ✗ | ✗ | 23.1× | ✗ | 7.3× | 1.7× | ✗ | 1.1× |
+| [Blood's own example](https://github.com/anomalyco/blood/tree/v0.0.19/apps/bsed) | 2.0× | 1.2× | 2.3× | 56.5× | 1.8× | 6.6× | 3.0× | 28.0× | 1.3× | 1.5× |
+| [sedes](https://github.com/jasisz/sedes) | 4.2× | 27.8× | 18.3× | 3.0× | 8.0× | 3.5× | 1.6× | 1.7× | ✗ | 2.0× |
+| [ripgsed](https://github.com/small-gear-lab/ripgsed) | 4.7× | 19.8× | 23.0× | 29.7× | 2.7× | 4.4× | 3.6× | 25.5× | 1.4× | 2.1× |
+| [fast-sed](https://github.com/jagprog5/fast-sed) | 5.1× | 34.4× | 52.1× | 35.9× | 5.8× | 11.7× | 3.6× | 8.4× | 2.6× | 2.9× |
+| [uutils sed 0.3](https://github.com/uutils/sed) | 8.2× | 74.3× | 80.1× | 7.9× | 4.5× | 8.3× | 2.6× | 4.0× | 2.4× | 3.2× |
+| [red 1.0.2](https://github.com/uutils/red) | 71.3× | 144.5× | 591.3× | 199.3× | 51.0× | 576.3× | 142.2× | 112.5× | 12.6× | 2.0× |
+| [sed-rs 3.0.0](https://github.com/quinnjr/sed-rs) | 11.5× | 64.9× | 70.1× | 8.5× | 6.9× | 7.1× | 4.0× | 4.3× | 3.1× | 2.1× |
+| [GNU sed 4.10](https://www.gnu.org/software/sed/) | 15.4× | 87.6× | 53.6× | 40.9× | 12.9× | 14.8× | 5.1× | 9.8× | 4.4× | 1.4× |
+| [Toybox 0.8.15](https://landley.net/toybox/) | 31.3× | 128.3× | 140.7× | 77.6× | 24.3× | 61.4× | 11.0× | ✗ | 14.6× | 1.5× |
+| [Unix V7 sed](https://github.com/dspinellis/sed-research-v7) | 48.1× | 125.0× | ✗ | ✗ | 26.6× | ✗ | 7.3× | 1.6× | ✗ | 1.1× |
 <!-- end of rivals -->
 
-bsed is the fastest of all of these in all 56 tasks on x64, and in 55 on arm64, where Unix V7 sed prints the first lines in 4% less time. On the Mac it's 50. There, Blood's own example takes 20% less time in place and 8 to 15% less where a word isn't there, sedes 33% less from a pipe, and GNU sed 4.10 and Unix V7 sed 9 to 12% less where there is hardly anything to do.
+Of the 168 times above, bsed's is the best of all of these in 163. The other five are within 6%: writing into a file on x64 (even) and the Mac (2%), where Blood's own example is as fast, and on arm64 and the Mac tasks that are over as soon as they start, where Unix V7 sed is 2 to 6% faster.
 
 To run them yourself, on your machine or on GitHub's:
 
