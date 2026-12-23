@@ -27,13 +27,14 @@ STEPS = ['N', 'N', 'n', 'p', 's/\\n/ /', 's/\\\\\\n//', 's/a/A/g', 's/[0-9]*/<&>
 # With something left over from most cycles, but not from all.
 KEEPS = ['h', 'H', 'x', 'g', 'G', 'x;G', 'H;x;s/\\n/,/g', '{x;p;x\n}', '$!{H;d\n}', '{H;$!d\n}', '{x;s/^\\n//;s/\\n/ /g\n}', '$!N;P;D', 'N;P;D', '$!N;s/a/b/;P;D', '$!N;/^\\(.*\\)\\n\\1$/!P;D']
 WHOLE = [
+    'n;d', '$!N;s/\\n/ /', 'N;N;s/\\n/+/g', '$!n;s/a/A/;$!n;/e/d', 'N;/a/d;s/\\n/ /',
     '$!N;/^\\(.*\\)\\n\\1$/!P;D', '$!N;s/^\\(.*\\)\\n\\1$/\\1/;t;D', '$!N;/^\\([^\\n]*\\)\\n\\1$/!D;s/\\n.*//',
     '/./{H;$!d\n}\nx;/the/!d;s/^\\n//', '/./{H;d\n}\nx;s/\\n/ /g', ':a;$!N;s/\\n[ab]/ /;ta;P;D', ':a;/\\\\$/{N;s/\\\\\\n//;ta\n}', 'H;$!d;x;s/\\n/,/g',
     '$!N;$!D', '$!{h;d\n}\nx;G', '/^$/{N;/^\\n$/D\n}', '/the/{x;p;x;G\n}', '/^$/!{H;d\n}\n/^$/{x;s/\\n/|/g;G\n}', '$!N;$!N;s/\\n/+/g', '$!N;$!N;P;D', 'x;/^$/d', 'x;$G', '/0$/{x;d\n}\nH;x;s/\\n/ /;h;d',
 ]
 
 # These have gone wrong before.
-KNOWN = [('/^$/,${/a/d\n}', 'prose'), ('1,${/a/d;s/1/one/g\n}', 'prose')] + [(s, f) for s in WHOLE[:4] for f in ('prose', 'numbers', 'blank')] + [('$!N;$!D', 'long'), ('$!N;P;D', 'numbers')]
+KNOWN = [('/^$/,${/a/d\n}', 'prose'), ('1,${/a/d;s/1/one/g\n}', 'prose')] + [(s, f) for s in WHOLE[:9] for f in ('prose', 'numbers', 'blank')] + [('$!N;$!D', 'long'), ('$!N;P;D', 'numbers')]
 
 
 def make(r, where):

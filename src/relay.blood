@@ -5,6 +5,8 @@
 /// is done. A thread starts with the first line, which is right for most scripts, and notes where the
 /// next few cycles started. If the block before ends in one of those places, all is well from there
 /// on. If it doesn't, cycles are run from where it ended until they come to such a place.
+///
+/// If all cycles take the same number of lines, it's enough to count those first.
 namespace bsed.relay
 
 /// Files with less left aren't worth it.
@@ -41,7 +43,8 @@ priv struct Common {
     trouble: Option<std.os.Errno>
 }
 
-priv linear struct Relay { lane: bsed.lane.Lane, common: std.sync.Mutex<Common> }
+/// `skips` has the number of lines at the start of each block that belong to a cycle from before.
+priv linear struct Relay { lane: bsed.lane.Lane, common: std.sync.Mutex<Common>, skips: Vec<u64> }
 
 /// Runs the script of `m` on part of a file. If that can't go on, for whatever reason, the rest is left
 /// to the caller.
@@ -53,16 +56,66 @@ pub fn run(m: bsed.machine.Machine, t: Track) -> Reached needs { std.os.Libc, st
     let block = std.num.clamp(n / workers / 8, SMALLEST, LARGEST)
     let lane = bsed.lane.Lane.new((n + block - 1) / block, workers)
     let common = Common { ready: Vec.from_fn(lane.slots) { _ => .None }, free: [], reached: start, blocks: 0, misses: 0, trouble: .None }
-    let q = Relay { lane: move lane, common: std.sync.Mutex.new(move common) }
+    let skips = if m.stride() > 1 { find_skips(t, block, workers, m.stride(), m.delimiter()) } else { [] }
+    let q = Relay { lane: move lane, common: std.sync.Mutex.new(move common), skips }
     let _ = std.tasks.run_workers(workers) { _ =>
         let w = m.fork()
         q.work(t, block, mut w)
     }
-    let Relay { lane, common } = move q
+    let Relay { lane, common, skips: _ } = move q
     lane.close()
     let left = common.into_inner()
     if left.trouble is .Some(e) { return fail e }
     left.reached
+}
+
+/// How many lines start in each block, as far as that is known.
+priv linear struct Census { next: std.sync.Atomic<u64>, counts: std.sync.Mutex<Vec<u64>> }
+
+/// How many lines at the start of each block aren't where a cycle starts that takes `stride` lines.
+priv fn find_skips(t: Track, block: u64, workers: u64, stride: u64, delim: u8) -> Vec<u64> needs { std.os.Libc, std.tasks.Tasks } {
+    let blocks = (t.to - t.from + block - 1) / block
+    let q = Census { next: std.sync.Atomic.new(0u64), counts: std.sync.Mutex.new(Vec.filled(blocks, 0u64)) }
+    let _ = std.tasks.run_workers(workers) { _ => q.work(t, block, blocks, delim) }
+    let Census { next: _, counts } = move q
+    let out: Vec<u64> = []
+    let before: u64 = 0
+    for c in counts.into_inner() {
+        out.push((stride - before % stride) % stride)
+        before += c
+    }
+    out
+}
+
+priv fn Census.work(q: Census, t: Track, block: u64, blocks: u64, delim: u8) needs { std.os.Libc } {
+    let b = std.bytes.Bytes.zeroed(1 << 16)
+    loop {
+        let i = q.next.fetch_add(1, .Relaxed)
+        if i >= blocks { return }
+        // A line starts after the end of another, or where all starts.
+        let first: u64 = if i == 0 { 1 } else { 0 }
+        let from = t.from + i * block - (1 - first)
+        let count = first + count_ends(t.raw, from, std.num.min(t.from + (i + 1) * block, t.to) - 1, delim, mut b)
+        q.counts.with { mut x => x[i] = count }
+    }
+}
+
+/// How many lines end from offset `from` to `to` of a file.
+priv fn count_ends(raw: i32, from: u64, to: u64, delim: u8, mut b: std.bytes.Bytes) -> u64 needs { std.os.Libc } {
+    let at = from
+    let count: u64 = 0
+    while at < to {
+        let most = std.num.min(to - at, b.len())
+        let n = match try { bsed.posix.read_at(raw, mut b.slice_mut(0, most), at)? } {
+            .Ok(n) => n
+            // Whoever has to do something with these lines will find out as well.
+            .Err(_) => 0
+        }
+        if n == 0 { break }
+        count += std.bytes.count_byte(b.view_range(0, n), delim)
+        at += n
+    }
+    count
 }
 
 /// What one thread does.
@@ -71,7 +124,8 @@ priv fn Relay.work(q: Relay, t: Track, block: u64, mut w: bsed.machine.Machine) 
         // One byte more in front tells whether a line starts right there.
         let from = t.from + i * block - (if i > 0 { 1 } else { 0 })
         let d = Done { page: q.common.with { mut x => x.free.pop() ?? bsed.page.Page.new() }, marks: [], stop: std.num.min(t.from + (i + 1) * block, t.to), end: 0, open: false, good: false }
-        if try { w.leg(t.raw, from, d.stop, i > 0, [], mut d.marks)? } is .Ok(r) {
+        let late = (if i > 0 { 1 } else { 0 }) + (if q.skips.is_empty() { 0 } else { q.skips[i] })
+        if try { w.leg(t.raw, from, d.stop, late, [], mut d.marks)? } is .Ok(r) {
             d.end = r.at
             d.open = r.open
             d.good = true
@@ -125,7 +179,7 @@ priv fn Done.add(mut d: Done, t: Track, mut w: bsed.machine.Machine, mut reached
     let from = d.printed_at(reached.at)
     if from.is_none() {
         let more: Vec<Mark> = []
-        let r = try { w.leg(t.raw, reached.at, d.stop, false, d.marks, mut more)? }
+        let r = try { w.leg(t.raw, reached.at, d.stop, 0, d.marks, mut more)? }
         let page = bsed.page.Page.new()
         w.give(mut page)
         let .Ok(r) = r else {

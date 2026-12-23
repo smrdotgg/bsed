@@ -396,15 +396,15 @@ pub fn Machine.fork(m: Machine) -> Machine needs { bsed.locale.C } {
 }
 
 /// Runs cycles from offset `from` of a file on, until one would start at `stop` or later, or in one of
-/// the `places`. With `late`, the first line doesn't count. Notes in `marks` where the first cycles
+/// the `places`. The first `late` lines don't count. Notes in `marks` where the first cycles
 /// started. What is printed stays here.
-pub fn Machine.leg(mut m: Machine, raw: i32, from: u64, stop: u64, late: bool, places: Vec<bsed.relay.Mark>, mut marks: Vec<bsed.relay.Mark>) -> bsed.relay.Reached needs { std.os.Libc, std.tasks.Tasks, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
+pub fn Machine.leg(mut m: Machine, raw: i32, from: u64, stop: u64, late: u64, places: Vec<bsed.relay.Mark>, mut marks: Vec<bsed.relay.Mark>) -> bsed.relay.Reached needs { std.os.Libc, std.tasks.Tasks, std.sys.Process, std.sys.Random, bsed.locale.C, bsed.posix.Calls } fails { bsed.fault.Fault } {
     m.input.begin_at(raw, from, stop)
     m.main_open = false
     m.pause = 0
     m.later.clear()
     m.space.release()
-    if late { let _ = m.take(false)? }
+    for _ in 0..late { let _ = m.take(false)? }
     let k: u64 = 0
     let at = m.input.offset()
     // The pattern space has something for the next cycle.
@@ -442,6 +442,28 @@ priv fn Machine.is_clean(m: Machine, goes_on: bool) -> bool {
     if !m.space.holds_nothing() { return false }
     if !goes_on { return true }
     m.space.is_line() && m.space.whole && !m.touched && !(m.replaced && m.asks) && m.later.is_empty() && !bsed.bulk.has(m.input.d.view_range(m.input.lo, m.input.hi), m.o.delim)
+}
+
+/// The byte that ends lines.
+pub fn Machine.delimiter(m: Machine) -> u8 { m.o.delim }
+
+/// How many lines each cycle takes, or 1 if that isn't certain.
+pub fn Machine.stride(m: Machine) -> u64 {
+    let n: u64 = 1
+    // Whether a cycle may have ended by then.
+    let over = false
+    for c in m.codes {
+        match c.name {
+            'n' | 'N' => {
+                if over || !(c.when == .Always && !c.negated || c.when == .Last && c.negated) { return 1 }
+                n += 1
+            }
+            '{' | 'D' | ':' | 'b' | 't' | 'T' => return 1
+            'd' | 'c' => over = true
+            _ => {}
+        }
+    }
+    n
 }
 
 /// Hands over what it has printed.
