@@ -8,7 +8,7 @@ const ROOM: u64 = 1 << 16
 pub struct Stream {
     pub raw: i32
     pub name: std.bytes.Bytes
-    pub d: std.bytes.Bytes
+    pub d: bsed.page.Page
     /// Write at once.
     pub eager: bool
 }
@@ -21,7 +21,7 @@ pub fn Broken.fault(b: Broken) -> bsed.fault.Fault needs { bsed.locale.C } { bse
 pub fn Stream.new(raw: i32, name: [u8], eager: bool) -> Stream {
     let n = std.bytes.Bytes.new()
     n.push_bytes(name)
-    Stream { raw, name: n, d: std.bytes.Bytes.with_capacity(if raw == 1 { ROOM + 4096 } else { 0 }), eager }
+    Stream { raw, name: n, d: bsed.page.Page.new(), eager }
 }
 
 priv fn Stream.write(s: Stream, d: [u8], what: str) needs { std.os.Libc } fails { Broken } {
@@ -34,27 +34,25 @@ pub fn Stream.broken(s: Stream, e: std.os.Errno) -> bsed.fault.Fault needs { bse
 
 /// Writes what has been collected.
 pub fn Stream.flush(mut s: Stream) needs { std.os.Libc } fails { Broken } {
-    s.write(s.d.view_of(), "couldn't flush ")?
-    s.d.clear()
+    s.write(s.d.view(), "couldn't flush ")?
+    s.d.len = 0
 }
 
 @cold
-priv fn Stream.spill(mut s: Stream, d: [u8]) needs { std.os.Libc } fails { Broken } {
-    let n = std.num.max(d.len(), 1)
+priv fn Stream.spill(mut s: Stream, d: [u8], from: u64, to: u64) needs { std.os.Libc } fails { Broken } {
+    let n = std.num.max(to - from, 1)
     let what = if n == 1 { "couldn't write 1 item to " } else { "couldn't write $n items to " }
-    s.write(s.d.view_of(), what)?
-    s.d.clear()
-    if d.len() >= ROOM { s.write(d, what)? } else { s.d.push_bytes(d) }
+    s.write(s.d.view(), what)?
+    s.d.len = 0
+    if to - from >= ROOM { s.write(d[from..to], what)? } else { s.d.push(d, from, to) }
 }
 
+/// Writes `d[from..to]`.
 @inline
-pub fn Stream.put(mut s: Stream, d: [u8]) needs { std.os.Libc } fails { Broken } {
-    if s.d.len() + d.len() > ROOM { return s.spill(d)? }
-    s.d.push_bytes(d)
+pub fn Stream.put(mut s: Stream, d: [u8], from: u64, to: u64) needs { std.os.Libc } fails { Broken } requires from <= to && to <= d.len() {
+    if s.d.len + (to - from) > ROOM { return s.spill(d, from, to)? }
+    s.d.push(d, from, to)
 }
-
-@inline
-pub fn Stream.put_byte(mut s: Stream, b: u8) { s.d.push_byte(b) }
 
 /// The same for someone who writes in pieces and wants them out.
 pub fn Stream.settle(mut s: Stream) needs { std.os.Libc } fails { Broken } { if s.eager { s.flush()? } }

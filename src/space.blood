@@ -1,50 +1,211 @@
 /// The pattern space and the hold space.
+///
+/// Text stays where it is for as long as it can. The pattern space may be lines of the input where
+/// they were read, or share what is held, with something more in front. Only changing it makes a
+/// copy, so `h`, `g` and `G` don't depend on how much is held.
 namespace bsed.space
 
-/// A text that can grow, and be cut off at the front.
-pub struct Space {
-    pub d: std.bytes.Bytes
-    pub from: u64
-    /// The text is the current line of the input, where it was read, and not in `d`.
-    pub inside: bool
-    /// It gets an end of line when it's printed.
+@derive(Copy, Eq)
+priv enum Place {
+    /// The current line of the input, or several.
+    Line
+    /// What is in `own` from `from` on.
+    Own
+    /// What is in `kept` from `from` on.
+    Kept
+}
+
+pub struct Spaces {
+    place: Place
+    own: bsed.page.Page
+    from: u64
+    /// What is held is in `kept` from `kept_from` on. Before that is room for more in front.
+    kept: bsed.page.Page
+    kept_from: u64
+    /// The pattern space gets an end of line when it's printed.
     pub whole: bool
+    kept_whole: bool
 }
 
-pub fn Space.new() -> Space { Space { d: std.bytes.Bytes.new(), from: 0, inside: false, whole: true } }
+/// Less than this is always copied.
+const LITTLE: u64 = 256
 
-/// Where the text is.
+pub fn Spaces.new() -> Spaces {
+    Spaces { place: .Own, own: bsed.page.Page.new(), from: 0, kept: bsed.page.Page.new(), kept_from: 0, whole: true, kept_whole: true }
+}
+
+/// Where the text of the pattern space is, among other things: from [[Spaces.lo]] to [[Spaces.hi]].
 @inline(always)
-pub fn Space.view_in(s: Space, input: bsed.input.Input) -> [u8] from { s, input } {
-    if s.inside { input.d.view_range(input.lo, input.hi) } else { s.d.view_range(s.from, s.d.len()) }
+pub fn Spaces.buffer(s: Spaces, input: bsed.input.Input) -> [u8] from { s, input } {
+    match s.place {
+        .Line => input.d.view_of()
+        .Own => s.own.d.view_of()
+        .Kept => s.kept.d.view_of()
+    }
 }
 
-pub fn Space.clear(mut s: Space) {
-    s.d.clear()
+@inline(always)
+pub fn Spaces.lo(s: Spaces, input: bsed.input.Input) -> u64 { if s.place == .Line { input.lo } else { s.from } }
+
+@inline(always)
+pub fn Spaces.hi(s: Spaces, input: bsed.input.Input) -> u64 {
+    match s.place {
+        .Line => input.hi
+        .Own => s.own.len
+        .Kept => s.kept.len
+    }
+}
+
+/// The text of the pattern space.
+pub fn Spaces.view(s: Spaces, input: bsed.input.Input) -> [u8] from { s, input } { s.buffer(input)[s.lo(input)..s.hi(input)] }
+
+/// The text of the hold space.
+pub fn Spaces.held(s: Spaces) -> [u8] from { s } { s.kept.d.view_range(s.kept_from, s.kept.len) }
+
+/// Whether the pattern space is where the input was read.
+@inline(always)
+pub fn Spaces.is_line(s: Spaces) -> bool { s.place == .Line }
+
+/// Whether nothing else has a part in the text of the pattern space, so that it can change in place.
+@inline(always)
+pub fn Spaces.is_own(s: Spaces) -> bool { s.place != .Kept }
+
+/// Changes bytes `from..to` of the buffer by a table.
+pub fn Spaces.turn(mut s: Spaces, mut input: bsed.input.Input, t: bsed.bulk.Table, from: u64, to: u64) {
+    if from >= to { return }
+    let out = if s.place == .Line { input.d.slice_mut(from, to) } else { s.own.d.slice_mut(from, to) }
+    t.turn(mut out, 0, to - from)
+}
+
+/// Writes `b` at `at` in the buffer.
+@inline(always)
+pub fn Spaces.set(mut s: Spaces, mut input: bsed.input.Input, at: u64, b: [u8], n: u64) requires n <= b.len() {
+    let out = if s.place == .Line { input.d.slice_mut(at, at + n) } else { s.own.d.slice_mut(at, at + n) }
+    for i in 0..n { out[i] = b[i] }
+}
+
+/// The pattern space is the line that was just read.
+@inline(always)
+pub fn Spaces.read(mut s: Spaces, whole: bool) {
+    s.place = .Line
+    s.whole = whole
+}
+
+/// Makes what is in `page` the pattern space, and leaves something to use again there.
+@inline
+pub fn Spaces.adopt(mut s: Spaces, mut page: bsed.page.Page) {
+    std.mem.swap(mut s.own, mut page)
     s.from = 0
-    s.inside = false
+    s.place = .Own
 }
 
-/// Makes the text its own.
-pub fn Space.settle(mut s: Space, input: bsed.input.Input) {
-    if !s.inside { return }
-    s.d.clear()
-    s.d.push_bytes(input.d.view_range(input.lo, input.hi))
+/// Gives the pattern space a copy of its own.
+priv fn Spaces.settle(mut s: Spaces, input: bsed.input.Input) {
+    if s.place == .Own { return }
+    s.own.len = 0
+    if s.place == .Line { s.own.push(input.d.view_of(), input.lo, input.hi) } else { s.own.push(s.kept.d.view_of(), s.from, s.kept.len) }
     s.from = 0
-    s.inside = false
+    s.place = .Own
 }
 
-/// Becomes a copy of `other`.
-pub fn Space.become(mut s: Space, other: Space, input: bsed.input.Input) {
-    s.clear()
-    s.d.push_bytes(other.view_in(input))
-    s.whole = other.whole
+/// Drops the text before `at` of the buffer.
+@inline(always)
+pub fn Spaces.cut(mut s: Spaces, mut input: bsed.input.Input, at: u64) { if s.place == .Line { input.lo = at } else { s.from = at } }
+
+/// `z`.
+pub fn Spaces.clear(mut s: Spaces) {
+    s.place = .Own
+    s.own.len = 0
+    s.from = 0
 }
 
-/// Adds an end of line and `other`.
-pub fn Space.join(mut s: Space, other: Space, delim: u8, input: bsed.input.Input) {
+/// Holds nothing.
+pub fn Spaces.release(mut s: Spaces) {
+    if s.place == .Kept { s.clear() }
+    s.kept.len = 0
+    s.kept_from = 0
+}
+
+/// `N`, for a line that was read apart from the pattern space.
+pub fn Spaces.join_line(mut s: Spaces, input: bsed.input.Input) {
     s.settle(input)
-    s.d.push_byte(delim)
-    s.d.push_bytes(other.view_in(input))
-    s.whole = other.whole
+    s.own.push_byte(input.delim)
+    s.own.push(input.d.view_of(), input.lo, input.hi)
+}
+
+/// `g`.
+pub fn Spaces.take_held(mut s: Spaces) {
+    s.place = .Kept
+    s.from = s.kept_from
+    s.whole = s.kept_whole
+}
+
+/// `G`.
+pub fn Spaces.join_held(mut s: Spaces, input: bsed.input.Input) {
+    let more = s.kept.len - s.kept_from
+    let lo = s.lo(input)
+    let hi = s.hi(input)
+    let n = hi - lo + 1
+    if s.place != .Kept && more > LITTLE && more > n {
+        // What is held has less to move, so this goes in front of it.
+        if s.kept_from < n { s.make_front(n) }
+        let at = s.kept_from - n
+        if s.place == .Line { s.kept.d.copy_from_slice(at, input.d.view_of(), lo, n - 1) } else { s.kept.d.copy_from_slice(at, s.own.d.view_of(), lo, n - 1) }
+        s.kept.d.set(s.kept_from - 1, input.delim)
+        s.place = .Kept
+        s.from = at
+    } else {
+        s.settle(input)
+        s.own.push_byte(input.delim)
+        s.own.push(s.kept.d.view_of(), s.kept_from, s.kept.len)
+    }
+    s.whole = s.kept_whole
+}
+
+/// Makes room for `n` bytes and as many as are held in front of them.
+@cold
+priv fn Spaces.make_front(mut s: Spaces, n: u64) {
+    let more = n + s.kept.len - s.kept_from
+    s.kept.reserve(more)
+    s.kept.d.copy_within(s.kept_from + more, s.kept_from, s.kept.len - s.kept_from)
+    s.kept_from += more
+    s.kept.len += more
+}
+
+/// `h`.
+pub fn Spaces.hold(mut s: Spaces, input: bsed.input.Input) {
+    match s.place {
+        .Kept => {}
+        .Own => {
+            std.mem.swap(mut s.own, mut s.kept)
+            s.place = .Kept
+        }
+        .Line => {
+            s.kept.len = 0
+            s.kept.push(input.d.view_of(), input.lo, input.hi)
+            s.kept_from = 0
+            s.kept_whole = s.whole
+            return
+        }
+    }
+    s.kept_from = s.from
+    s.kept_whole = s.whole
+}
+
+/// `H`.
+pub fn Spaces.hold_more(mut s: Spaces, input: bsed.input.Input) {
+    if s.place == .Kept { s.settle(input) }
+    s.kept.push_byte(input.delim)
+    if s.place == .Line { s.kept.push(input.d.view_of(), input.lo, input.hi) } else { s.kept.push(s.own.d.view_of(), s.from, s.own.len) }
+    s.kept_whole = s.whole
+}
+
+/// `x`.
+pub fn Spaces.swap(mut s: Spaces, input: bsed.input.Input) {
+    if s.place != .Kept {
+        s.settle(input)
+        std.mem.swap(mut s.own, mut s.kept)
+    }
+    std.mem.swap(mut s.from, mut s.kept_from)
+    std.mem.swap(mut s.whole, mut s.kept_whole)
 }

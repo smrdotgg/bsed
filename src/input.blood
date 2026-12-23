@@ -33,14 +33,22 @@ pub struct Input {
     pub whole: bool
     /// Goes up when bytes move.
     pub moves: u64
+    /// Ends of lines that were already seen: `ends` has a bit for each from `near` on.
+    near: u64
+    ends: u32
 }
+
+/// Far from any position, even after wrapping around.
+const FAR: u64 = 1 << 63
+/// How many bytes are looked at together.
+const STRIDE: u64 = 32
 
 pub fn Input.new(files: Vec<std.bytes.Bytes>, separate: bool, delim: u8, careful: bool) -> Input {
     let all = files.clone()
     if all.is_empty() { all.push(std.bytes.Bytes.from_vec(std.bytes.of_str("-"))) }
     Input {
         files: move all, next: 0, separate, delim, careful, raw: -1, ended: true, source: 0,
-        d: std.bytes.Bytes.zeroed(CHUNK + PAD), at: 0, end: 0, line: 0, lo: 0, hi: 0, whole: true, moves: 0,
+        d: std.bytes.Bytes.zeroed(CHUNK + PAD), at: 0, end: 0, line: 0, lo: 0, hi: 0, whole: true, moves: 0, near: FAR, ends: 0,
     }
 }
 
@@ -66,6 +74,7 @@ pub fn Input.advance(mut r: Input) {
 pub fn Input.begin(mut r: Input, raw: i32) {
     r.raw = raw
     r.ended = false
+    r.near = FAR
 }
 
 /// Goes back to where the open file starts, if it can.
@@ -76,6 +85,7 @@ pub fn Input.rewind(mut r: Input) needs { std.os.Libc } {
     r.lo = 0
     r.hi = 0
     r.end = 0
+    r.near = FAR
     r.ended = false
 }
 
@@ -89,6 +99,7 @@ pub fn Input.close(mut r: Input) needs { std.os.Libc } {
 /// Reads more, and keeps what there is from `keep` on.
 @cold
 priv fn Input.fill(mut r: Input, keep: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    r.near = FAR
     let size = r.d.len() - PAD
     if keep > 0 && size - r.end < CHUNK / 2 {
         r.d.copy_within(0, keep, r.end - keep)
@@ -110,9 +121,48 @@ priv fn Input.fill(mut r: Input, keep: u64) needs { std.os.Libc } fails { std.os
     r.end += n
 }
 
+/// Where the next line ends, or `end` if that isn't there yet.
+@inline(always) @overflow(wrap)
+priv fn Input.next_end(mut r: Input) -> u64 {
+    let base = r.near
+    let mask = r.ends
+    let d = r.d.view_of()
+    let mark = std.simd.u8x32.splat(r.delim)
+    if r.at - base >= STRIDE {
+        base = r.at
+        if base >= r.end { return r.end }
+        mask = (std.simd.u8x32.load_slice(d, base) == mark).bitmask()
+    }
+    while mask == 0 {
+        base += STRIDE
+        if base >= r.end {
+            r.near = FAR
+            return r.end
+        }
+        mask = (std.simd.u8x32.load_slice(d, base) == mark).bitmask()
+    }
+    r.near = base
+    r.ends = mask & (mask - 1)
+    std.num.min(base + mask.trailing_zeros().to_u64(), r.end)
+}
+
 /// Takes the next line of the open file. False if there are none. With `join`, it goes on the end of
 /// the current line, with an end of line between.
+@inline
 pub fn Input.take(mut r: Input, join: bool) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let p = r.next_end()
+    if p == r.end { return r.take_slowly(join)? }
+    if !join { r.lo = r.at }
+    r.hi = p
+    r.at = p + 1
+    r.whole = true
+    r.line += 1
+    r.source = r.next
+    true
+}
+
+priv fn Input.take_slowly(mut r: Input, join: bool) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    r.near = FAR
     let from = r.at
     loop {
         let p = std.bytes.find_byte(r.d.view_of(), from, r.end, r.delim)
@@ -182,6 +232,7 @@ pub fn Input.rest(r: Input, mind_last: bool, least: u64) -> Option<(u64, u64)> n
 /// Goes on at offset `at` of the open file, after `count` lines that were dealt with.
 pub fn Input.skip_to(mut r: Input, at: u64, count: u64) needs { std.os.Libc } {
     bsed.posix.go_to(r.raw, at)
+    r.near = FAR
     r.end = r.at
     r.line += count
     r.source = r.next
@@ -189,12 +240,26 @@ pub fn Input.skip_to(mut r: Input, at: u64, count: u64) needs { std.os.Libc } {
 
 /// Goes on after lines that were dealt with.
 pub fn Input.pass(mut r: Input, end: u64, count: u64) {
+    r.near = FAR
     r.at = end
     r.line += count
     r.source = r.next
 }
 
+/// Adds as many lines to the current one as possible right now, but for a last one that has to come
+/// after them.
+pub fn Input.gather(mut r: Input) {
+    if r.end - r.at < 2 { return }
+    let .Some(i) = std.bytes.rfind_byte(r.d.view_range(r.at, r.end - 1), r.delim) else { return }
+    let to = r.at + i + 1
+    r.line += std.bytes.count_byte(r.d.view_range(r.at, to), r.delim)
+    r.hi = to - 1
+    r.at = to
+    r.near = FAR
+}
+
 /// Whether the open file has more. With `keep`, the current line has to stay where it is.
+@inline
 pub fn Input.has_more(mut r: Input, keep: bool) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     while r.at == r.end && !r.ended { r.fill(if keep { r.lo } else { r.at })? }
     r.at < r.end

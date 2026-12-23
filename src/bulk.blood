@@ -79,6 +79,27 @@ pub fn Table.apply(t: Table, d: [u8], from: u64, to: u64, mut out: bsed.page.Pag
     out.len = base + n
 }
 
+/// Replaces every byte of `d[from..to]`.
+@overflow(wrap)
+pub fn Table.turn(t: Table, mut d: [u8], from: u64, to: u64) requires from <= to && to <= d.len() {
+    let i = from
+    let low = std.simd.u8x32.splat(15)
+    let four = std.simd.u8x32.splat(4)
+    while i + STRIDE <= to {
+        let v = std.simd.u8x32.load_slice(d, i)
+        let high = v >> four
+        let index = v & low
+        let r = v
+        for k in 0..t.count { r = std.simd.u8x32.select(high == std.simd.u8x32.splat(t.rows[k]), std.simd.u8x32.swizzle(t.into[k], index), r) }
+        std.simd.u8x32.store_slice(r, mut d, i)
+        i += STRIDE
+    }
+    while i < to {
+        d[i] = t.bytes[d[i].to_u64()]
+        i += 1
+    }
+}
+
 @inline
 pub fn has(d: [u8], b: u8) -> bool { std.bytes.find_byte(d, 0, d.len(), b) < d.len() }
 

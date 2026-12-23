@@ -78,11 +78,11 @@ priv struct Piece { from: u64, len: u64, group: u32 }
 /// A replacement, ready to be put in many times.
 pub struct Filling {
     /// Followed by room for reading past it.
-    text: std.bytes.Bytes
-    len: u64
+    pub text: std.bytes.Bytes
+    pub len: u64
     pieces: Vec<Piece>
     /// It's always the same.
-    constant: bool
+    pub constant: bool
     /// It has groups other than the whole match.
     has_groups: bool
     /// It changes case.
@@ -108,7 +108,7 @@ pub struct Tools {
     pub texts: Vec<std.bytes.Bytes>
     pub l: bsed.locale.Locale
     pub delim: u8
-    groups: Vec<u64>
+    pub groups: Vec<u64>
     spare: std.bytes.Bytes
     /// A range is over for good.
     pub settled: bool
@@ -370,6 +370,13 @@ priv fn fill(mut r: bsed.regex.Regex, mut t: Tools, which: u64, d: [u8], m: bsed
         t.groups.push(m.from)
         t.groups.push(m.to)
     }
+    t.put_in(which, d, mut out)
+}
+
+/// The same with the groups that are in `groups` already.
+@inline
+pub fn Tools.put_in(mut t: Tools, which: u64, d: [u8], mut out: bsed.page.Page) needs { bsed.locale.C } {
+    let f = t.fillings[which]
     if f.turns {
         turn(mut t, which, d, mut out)
         return

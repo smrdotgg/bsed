@@ -186,6 +186,20 @@ pub fn Regex.forget(mut r: Regex) { r.marked = NO_SPAN }
 @inline
 priv fn edge_of(delim: u8) -> u32 { delim.to_u32() }
 
+/// Whether [[Regex.next_need]] can tell anything.
+@inline(always)
+pub fn Regex.has_need(r: Regex) -> bool { r.literal.is_some() || r.need.is_some() }
+
+/// The next place in `d[from..to]` with a text that every match has, or `to`.
+pub fn Regex.next_need(r: Regex, d: [u8], from: u64, to: u64) -> u64 requires from <= to && to <= d.len() {
+    let c = bsed.hunt.FRESH
+    if r.literal.is_some() { r.literal.next(d, from, to, mut c) } else { r.need.next(d, from, to, mut c) }
+}
+
+/// Whether what a match is depends on what comes before or after it.
+@inline(always)
+pub fn Regex.has_conditions(r: Regex) -> bool { r.n.has_conditions || r.has_back }
+
 /// Finds the first match in the text `d[lo..hi]` that starts at `from` or later.
 pub fn Regex.search(mut r: Regex, d: [u8], lo: u64, hi: u64, from: u64, mut m: Span) -> bool needs { bsed.locale.C } requires lo <= from && from <= hi && hi <= d.len() {
     r.has_found = false

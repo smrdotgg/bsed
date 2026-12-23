@@ -272,7 +272,7 @@ priv fn Reader.is_empty(r: Reader, x: u32) -> bool { r.p.nodes[x.to_u64()].kind 
 priv fn Reader.branch(mut r: Reader) -> u32 needs { bsed.locale.C } fails { Bad } {
     let kids: Vec<u32> = []
     while r.token != .End && r.token != .Bar {
-        if r.token == .Close && (r.depth > 0 || !r.o.extended) { break }
+        if r.token == .Close && r.depth > 0 { break }
         let piece = r.piece()?
         let k = r.p.nodes[piece.to_u64()].kind
         // Multi-byte characters come as a sequence.
